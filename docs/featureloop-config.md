@@ -9,15 +9,15 @@ to start.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `FL_GATES` | *(required)* | The authoritative pass/fail gate — your local mirror of CI. Runs in the worktree; first failing command stops the chain and writes `tasks/failures/pipeline.md`. |
-| `FL_BASE_BRANCH` | `main` | Branch the worktree forks from. |
+| `FL_BASE_BRANCH` | `main` | Branch the work forks from, as `origin/<branch>`. `feature-loop-docker` fetches it on the host before the run; the container needs no access to your git remote. |
 | `FL_MAX_ITERS` | `5` | Max build → verify → fix cycles before giving up. |
 | `FL_PLAN_FILE` | `tasks/plan.md` | Where `/plan` wrote the plan. |
-| `FL_WT_DIR` | `<repo>/.worktrees/<TICKET>` | Worktree location. |
+| `FL_WT_DIR` | `<repo>/.worktrees/<TICKET>` | Worktree location. Under `feature-loop-docker` it is a host path: where the runner creates the worktree for the imported branch, or fast-forwards the one already there. |
 | `FL_IMAGE` | *(unset)* | **Bring your own image** — an existing image to use as the base. |
 | `FL_DOCKERFILE` | *(unset)* | A Dockerfile to build as the base, if `FL_IMAGE` is unset. With neither `FL_IMAGE` nor `FL_DOCKERFILE` set, the base falls back to `node:22-bookworm-slim`. |
 | `FL_DEFAULT_BASE` | `node:22-bookworm-slim` | The base image used when neither `FL_IMAGE` nor `FL_DOCKERFILE` is set. Override it to change that fallback without naming a per-repo base. |
 | `FL_BUILD_PROMPT` / `FL_TEST_PROMPT` / `FL_SECURITY_PROMPT` / `FL_SIMPLIFY_PROMPT` / `FL_RETROSPECTIVE_PROMPT` | sensible defaults | Override the prompt for any phase. |
-| `FL_ARCHIVE_DIR` | `$HOME/.feature-loop` | Where each run is archived (`runs/<RUN_ID>/`). Read on the host; the docker runner bind-mounts this host path into the container at `/home/fluser/.feature-loop` and pins the engine's in-container `FL_ARCHIVE_DIR` to that target, so any value set here survives worktree teardown. Env wins over `.featureloop` for this var. |
+| `FL_ARCHIVE_DIR` | `$HOME/.feature-loop` | Where each run is archived (`runs/<RUN_ID>/`). Read on the host; the docker runner bind-mounts this host path into the container at `/home/fluser/.feature-loop` and pins the engine's in-container `FL_ARCHIVE_DIR` to that target, so any value set here survives worktree teardown. Env wins over `.featureloop` for this var. In a Docker run this directory is also how the result leaves the container: the feature branch as `runs/<RUN_ID>/branch.bundle`, plus `uncommitted.patch` when a phase was cut off with edits it had not committed. |
 | `FL_RETROSPECTIVE` | `1` | Set to `0` to skip the post-run Claude reflection (saves one API call per run). |
 | `FL_PHASE_TIMEOUT` | `1200` | Per-phase wall-clock bound (seconds) for every token-spending `claude -p` call (build, the test/security gates, simplify, retrospective). A throttled or wedged call is killed at the limit so it can't hang the run; a timed-out gate is marked failed and retried, and a timed-out post-green simplify is skipped so the green tip still ships. Requires GNU `timeout` (present in the Docker base and on CI); absent it, calls run unbounded. |
 | `FL_MAX_BUDGET_USD` | *(unset)* | Optional per-phase API-spend cap (USD), passed as `--max-budget-usd` to each `claude -p` call to bound a runaway agentic loop by cost. Opt-in — left unset there is no cap, so a guessed default can't silently truncate a legitimate multi-step phase. Complements `FL_PHASE_TIMEOUT` (wall-clock) with a cost ceiling. |

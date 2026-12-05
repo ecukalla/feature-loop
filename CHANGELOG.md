@@ -6,7 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **`feature-loop-docker` no longer gives the container a writable view of your repo.**
+  The repo was bind-mounted read-write while every phase ran with
+  `--dangerously-skip-permissions`, so a run could leave something behind that the host
+  executes later — `.featureloop` (sourced by the runner), a git hook, a line of git
+  config. The repo is now mounted **read-only**; the engine works in a private clone
+  inside the container and hands the feature branch back as a git bundle, which the
+  runner fetches on the host. The `safe.directory "*"` wrapper is gone: git is told the
+  mounted repo is safe for the engine's own fetches only. (#133, #74)
+
 ### Added
+
+- Isolated mode in the engine: with `FL_SRC_DIR` set it treats that repo as read-only
+  input, works in a private clone, and writes the branch to `branch.bundle` in the run's
+  archive directory after every build phase and on exit. `FL_RUN_ID` names the run.
+  Both are environment-only. (#133)
+- `tests/e2e-docker.bats` and an `e2e-docker` CI job: the first tests that run the real
+  container rather than a stubbed `docker`. Opt-in locally with `FL_E2E_DOCKER=1`. (#133)
 
 - `scripts/lint-docs.sh`, a zero-token docs-drift check wired in as a pre-commit hook (and
   so into CI's `lint` job). It fails when a doc names a repo path that is not tracked,
@@ -19,6 +37,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `feature-loop-docker` runs differently around the container now that the repo is
+  mounted read-only (see Security) — **behaviour you may notice** (#133):
+  - The worktree at `FL_WT_DIR` and the branch appear on the host **when the run ends**,
+    not while it runs. Watch a run through its archive directory instead: the runner
+    prints a `live status:` line, and `STATUS.md` and `logs/` there update as it goes.
+  - Run artefacts (`STATUS.md`, `logs/`, `failures/`, `retrospective.md`) are in
+    `$FL_ARCHIVE_DIR/runs/<RUN_ID>/` only; they are no longer copied under the
+    worktree's `tasks/`.
+  - The runner fetches `origin/<FL_BASE_BRANCH>` on the host before starting, so private
+    remotes work and the container needs no git credentials.
+  - Importing is fast-forward only. If the branch has commits of yours the run did not
+    start from, or the worktree has files in the way, the runner changes nothing, exits
+    non-zero and prints how to take the bundle's commits by hand.
+  - A second run for the same ticket continues from the existing branch.
+  - Edits a phase had not committed when the run ended are saved as `uncommitted.patch`
+    in the run's archive directory.
+  - `FL_WT_DIR` now means a host path under Docker. The runner must be started from the
+    repo's main checkout, not from a linked worktree, and it stays alive after the
+    container exits (it no longer `exec`s docker) to do the import.
+  - Running `bin/feature-loop` directly is unchanged.
 - CI: every job now runs on every pull request. The workflow-level `paths-ignore` skipped
   `lint`, `test` and `validate-plugin` alike on docs-only PRs, so secret scanning,
   markdownlint and the new docs check never ran on the changes they exist for. (#82)
