@@ -14,6 +14,10 @@
 # State → <worktree>/tasks/STATUS.md. Runs each `claude -p` with
 # --dangerously-skip-permissions, so use it inside a container (see feature-loop-docker).
 #
+# With FL_SRC_DIR set (how feature-loop-docker runs it) step 1 is a private clone of that
+# read-only repo instead of a worktree, and the branch comes back as a git bundle in the
+# run's archive dir — see "the source" below.
+#
 # Usage: feature-loop <TICKET> <slug>
 set -euo pipefail
 
@@ -21,6 +25,7 @@ readonly FL_VERSION="0.5.4"
 # Conservative identifier — TICKET/SLUG end up in branch names, paths, image tags,
 # and the shell command that enters the container.
 readonly IDENT_RE='^[A-Za-z0-9._-]{1,64}$'
+readonly RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 
 die() {
   echo "ERROR: $*" >&2
@@ -104,7 +109,24 @@ SLUG="${2:-}"
 validate_ident TICKET "$TICKET"
 validate_ident SLUG "$SLUG"
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
+# ---- the source: where the run reads from ----
+# Direct mode: the source is the repo this is run in, and the loop works in a git
+# worktree of it. Isolated mode (FL_SRC_DIR — what feature-loop-docker uses): the source
+# is read-only input. The loop works in a private clone and hands the branch back as a
+# git bundle in the run's archive dir; it never writes under FL_SRC_DIR (ISSUE-133).
+# Both variables are read from the environment here, before .featureloop is sourced, so
+# the config cannot move the source or rename the run.
+ISOLATED=0
+if [ -n "${FL_SRC_DIR:-}" ]; then
+  ISOLATED=1
+  REPO_ROOT="$(cd "$FL_SRC_DIR" 2> /dev/null && pwd -P)" || die "FL_SRC_DIR is not a directory: $FL_SRC_DIR"
+else
+  REPO_ROOT="$(git rev-parse --show-toplevel)"
+fi
+# The run id names the run's archive dir. A caller that must find that dir afterwards
+# (the docker runner, to import the bundle) passes its own; it is a path component.
+RUN_ID="${FL_RUN_ID:-${TICKET}-$(date -u +%Y%m%dT%H%M%SZ)}"
+[[ "$RUN_ID" =~ $RUN_ID_RE ]] || die "FL_RUN_ID must match $RUN_ID_RE"
 
 # ---- defaults, then project config overrides them ----
 FL_BASE_BRANCH="${FL_BASE_BRANCH:-main}"
@@ -145,6 +167,8 @@ _HERMETIC_DECIDED="$HERMETIC"
 # shellcheck disable=SC1091
 [ "$NO_CONFIG" -eq 0 ] && [ -f "$REPO_ROOT/.featureloop" ] && . "$REPO_ROOT/.featureloop"
 [ -n "$_FL_ARCHIVE_DIR_ENV" ] && FL_ARCHIVE_DIR="$_FL_ARCHIVE_DIR_ENV"
+# This run's archive dir. In isolated mode it is also how the result leaves the workspace.
+RUN_DIR="$FL_ARCHIVE_DIR/runs/$RUN_ID"
 DRY_RUN="$_DRY_RUN_DECIDED"
 HERMETIC="$_HERMETIC_DECIDED"
 
@@ -177,9 +201,6 @@ FL_SECURITY_PROMPT="${FL_SECURITY_PROMPT:-Use the agent-skills security-and-hard
 FL_SIMPLIFY_PROMPT="${FL_SIMPLIFY_PROMPT:-Use the agent-skills code-simplification skill to simplify the changes on this branch without changing behavior. Run tests after each change and revert any that break. Do NOT edit anything under tasks/.}"
 FL_RETROSPECTIVE_PROMPT="${FL_RETROSPECTIVE_PROMPT:-Read tasks/STATUS.md and every file under tasks/logs/ and tasks/failures/. Write a concise retrospective to tasks/retrospective.md with three sections: ## What went well / ## What needed fixing (and what worked) / ## What should improve next run. Bullet points, no preamble.}"
 
-GIT_COMMON_DIR="$(cd "$REPO_ROOT" && git rev-parse --git-common-dir)"
-case "$GIT_COMMON_DIR" in /*) : ;; *) GIT_COMMON_DIR="$REPO_ROOT/$GIT_COMMON_DIR" ;; esac
-WT_DIR="${FL_WT_DIR:-$REPO_ROOT/.worktrees/$TICKET}"
 BRANCH="feature/${TICKET}-${SLUG}"
 FLAGS=(--dangerously-skip-permissions)
 # Suppress AI attribution by default. The host ~/.claude is intentionally never
@@ -202,7 +223,6 @@ command -v timeout > /dev/null 2>&1 && FL_TIMEOUT=(timeout -k 30 "$FL_PHASE_TIME
 
 # Run identity + timing — set before the EXIT trap so the archive captures everything,
 # even an unexpected early exit.
-RUN_ID="${TICKET}-$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_START_EPOCH="$(date +%s)"
 RUN_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 OUTCOME="unknown"
@@ -210,15 +230,69 @@ OUTCOME="unknown"
 # a normal finish and skip the billable retrospective call on an interrupt (ISSUE-58).
 INTERRUPTED=0
 
-# Never let the worktree dir or runtime artifacts get committed (shared across worktrees).
-EXCLUDE="$GIT_COMMON_DIR/info/exclude"
-mkdir -p "$(dirname "$EXCLUDE")"
-touch "$EXCLUDE"
-grep -qxF '.worktrees/' "$EXCLUDE" || echo '.worktrees/' >> "$EXCLUDE"
-grep -qxF 'tasks/' "$EXCLUDE" || echo 'tasks/' >> "$EXCLUDE"
+# ---- the workspace: where the loop works ----
+# SRC_TIPS: the commits an isolated workspace took from the source. The host already has
+# them, so the bundle leaves them out. Kept here rather than re-read from refs at export
+# time, because the agent can move refs in the workspace.
+SRC_TIPS=""
 
-git -C "$REPO_ROOT" fetch origin "$FL_BASE_BRANCH"
-[ -d "$WT_DIR" ] || git -C "$REPO_ROOT" worktree add -b "$BRANCH" "$WT_DIR" "origin/$FL_BASE_BRANCH"
+# Isolated mode: build a private clone of the read-only source at <dir>, on the feature
+# branch. It takes exactly two things from the source: the base as the source last saw it
+# (origin/<base> — the docker runner fetches it before the run) and, when an earlier run
+# left one, the feature branch, so a not-green run is continued instead of restarted.
+# The source is only ever read — `git fetch <path>`, `git ls-remote <path>` and its config
+# file. Git is never run inside it, so it needs no safe.directory entry.
+fl_clone_source() {
+  local dest="$1" base="refs/remotes/origin/$FL_BASE_BRANCH" head="refs/heads/$BRANCH" k v
+  git init -q "$dest"
+  git -C "$dest" fetch -q --no-tags "$REPO_ROOT" "+$base:$base" ||
+    die "cannot read origin/$FL_BASE_BRANCH from $REPO_ROOT — run 'git fetch origin $FL_BASE_BRANCH' there first"
+  SRC_TIPS="$(git -C "$dest" rev-parse "$base")"
+  if [ -n "$(git ls-remote "$REPO_ROOT" "$head")" ]; then
+    git -C "$dest" fetch -q --no-tags "$REPO_ROOT" "+$head:$head"
+    SRC_TIPS="$SRC_TIPS $(git -C "$dest" rev-parse "$head")"
+    git -C "$dest" checkout -q "$BRANCH"
+  else
+    git -C "$dest" checkout -q --no-track -b "$BRANCH" "$base"
+  fi
+  mkdir -p "$dest/.git/info"
+  echo 'tasks/' >> "$dest/.git/info/exclude"
+  # Commits carry the identity the source repo itself configures, as they did when the
+  # loop worked in a worktree of it.
+  for k in user.name user.email; do
+    v="$(git config --file "$REPO_ROOT/.git/config" --get "$k" 2> /dev/null || true)"
+    [ -z "$v" ] || git -C "$dest" config "$k" "$v"
+  done
+}
+
+if [ "$ISOLATED" -eq 1 ]; then
+  # Fail before any work is paid for: the archive is the only way the result gets out.
+  { mkdir -p "$RUN_DIR" 2> /dev/null && [ -w "$RUN_DIR" ]; } ||
+    die "cannot write the run archive at $RUN_DIR — an isolated run has no other way to hand back its result"
+  # Scratch, never configurable: it is deleted when the run exits (see on_exit).
+  SCRATCH="$(mktemp -d)"
+  WT_DIR="$SCRATCH/$TICKET"
+  fl_clone_source "$WT_DIR"
+  WT_LABEL="isolated clone, discarded on exit — the branch is exported as \`branch.bundle\`"
+  SEE_STATUS="STATUS.md in the run archive"
+  SEE_FAILURES="See failures/ and logs/ in the run archive."
+else
+  SEE_STATUS="tasks/STATUS.md"
+  SEE_FAILURES="See tasks/failures/ and tasks/logs/."
+  GIT_COMMON_DIR="$(cd "$REPO_ROOT" && git rev-parse --git-common-dir)"
+  case "$GIT_COMMON_DIR" in /*) : ;; *) GIT_COMMON_DIR="$REPO_ROOT/$GIT_COMMON_DIR" ;; esac
+  WT_DIR="${FL_WT_DIR:-$REPO_ROOT/.worktrees/$TICKET}"
+  # Never let the worktree dir or runtime artifacts get committed (shared across worktrees).
+  EXCLUDE="$GIT_COMMON_DIR/info/exclude"
+  mkdir -p "$(dirname "$EXCLUDE")"
+  touch "$EXCLUDE"
+  grep -qxF '.worktrees/' "$EXCLUDE" || echo '.worktrees/' >> "$EXCLUDE"
+  grep -qxF 'tasks/' "$EXCLUDE" || echo 'tasks/' >> "$EXCLUDE"
+
+  git -C "$REPO_ROOT" fetch origin "$FL_BASE_BRANCH"
+  [ -d "$WT_DIR" ] || git -C "$REPO_ROOT" worktree add -b "$BRANCH" "$WT_DIR" "origin/$FL_BASE_BRANCH"
+  WT_LABEL="\`$WT_DIR\`"
+fi
 cd "$WT_DIR"
 mkdir -p tasks/logs tasks/failures
 cp "$REPO_ROOT/$FL_PLAN_FILE" tasks/plan.md
@@ -430,7 +504,7 @@ render_status() {
 # ${TICKET} — feature-loop${dry}        iteration ${ITER} / ${FL_MAX_ITERS}
 
 - branch:   \`${BRANCH}\`
-- worktree: \`${WT_DIR}\`
+- worktree: ${WT_LABEL}
 
 | Phase              | State       |
 |--------------------|-------------|
@@ -445,6 +519,11 @@ Open failures: ${open}
 
 _updated $(date '+%Y-%m-%d %H:%M:%S')_
 EOF
+  # Isolated mode: the workspace is out of the host's sight, so keep a copy of the board
+  # where the run can be watched from — its archive dir.
+  if [ "$ISOLATED" -eq 1 ]; then
+    cp tasks/STATUS.md "$RUN_DIR/STATUS.md" 2> /dev/null || true
+  fi
 }
 # One bounded headless `claude -p` phase call. Wrapped in FL_TIMEOUT so a throttled or
 # wedged call can't hang the run, and capped at FL_MAX_BUDGET_USD (when set) so a runaway
@@ -504,6 +583,32 @@ run_retrospective() {
   fl_claude "$FL_RETROSPECTIVE_PROMPT" > "tasks/logs/retrospective.log" 2>&1 || true
 }
 
+# Isolated mode: write the feature branch to <dir>/branch.bundle — only the commits the
+# source does not already have, so the bundle stays small and the host must hold the
+# commits the run started from to accept it. Written under a temporary name and renamed,
+# so a reader never sees a partial bundle. A branch with no new commits leaves no bundle:
+# there is nothing for the host to import.
+fl_export_bundle() {
+  local dir="$1" ref="refs/heads/$BRANCH"
+  # shellcheck disable=SC2086  # SRC_TIPS is a space-separated list of commit ids
+  [ -n "$(git rev-list -n 1 "$ref" --not $SRC_TIPS 2> /dev/null)" ] || return 0
+  # shellcheck disable=SC2086
+  git bundle create -q "$dir/branch.bundle.tmp" "$ref" --not $SRC_TIPS &&
+    mv -f "$dir/branch.bundle.tmp" "$dir/branch.bundle"
+}
+
+# Isolated mode: save the edits the run left uncommitted (a phase that timed out, a
+# simplify pass that broke the gates) as <dir>/uncommitted.patch; they would otherwise be
+# lost with the clone. It applies on top of the exported branch. New files are included,
+# except an untracked SPEC.md, which the engine itself copied in from the source.
+# Exit-time only: `add -N` touches the index, which must not happen under a running phase.
+fl_export_patch() {
+  local dir="$1"
+  git add -N -- . ':(exclude)SPEC.md' 2> /dev/null || true
+  git diff HEAD --binary > "$dir/uncommitted.patch" 2> /dev/null || true
+  [ -s "$dir/uncommitted.patch" ] || rm -f "$dir/uncommitted.patch"
+}
+
 archive_run() {
   local outcome="${1:-unknown}"
   local end_epoch duration arc_dir idx dry_json=false dry_label=""
@@ -513,7 +618,7 @@ archive_run() {
   fi
   end_epoch="$(date +%s)"
   duration=$((end_epoch - RUN_START_EPOCH))
-  arc_dir="$FL_ARCHIVE_DIR/runs/$RUN_ID"
+  arc_dir="$RUN_DIR"
   mkdir -p "$arc_dir" 2> /dev/null || return 0
 
   # Carry the artefacts that survive worktree teardown.
@@ -521,6 +626,11 @@ archive_run() {
   [ -f tasks/retrospective.md ] && cp tasks/retrospective.md "$arc_dir/" 2> /dev/null || true
   [ -d tasks/logs ] && cp -R tasks/logs "$arc_dir/" 2> /dev/null || true
   [ -d tasks/failures ] && cp -R tasks/failures "$arc_dir/" 2> /dev/null || true
+
+  if [ "$ISOLATED" -eq 1 ]; then
+    fl_export_bundle "$arc_dir" || true
+    fl_export_patch "$arc_dir" || true
+  fi
 
   # Per-file diff stat so you see what changed without checking out the branch.
   git diff --stat "origin/$FL_BASE_BRANCH"..HEAD > "$arc_dir/diff.stat" 2> /dev/null || true
@@ -583,6 +693,10 @@ on_exit() {
   render_status 2> /dev/null || true
   run_retrospective || true
   archive_run "${OUTCOME:-unknown}" || true
+  # The isolated clone is scratch: the bundle and the archive are the run's result.
+  if [ "$ISOLATED" -eq 1 ]; then
+    cd / && rm -rf "$SCRATCH"
+  fi
   # Derive the exit code from an explicit success signal, not $? (ISSUE-45). On
   # macOS's stock Bash 3.2 a `set -u` abort (unbound scalar or empty-array
   # expansion) enters this EXIT trap with $?==0, so a crashed run would exit 0 and
@@ -756,6 +870,11 @@ for i in $(seq 1 "$FL_MAX_ITERS"); do
   ITER="$i"
   hdr "${TICKET} — feature-loop (iteration ${ITER}/${FL_MAX_ITERS})"
   run_build
+  # Isolated mode: put what the build just committed where the host can reach it, so the
+  # work survives the container being killed before the exit-time export.
+  if [ "$ISOLATED" -eq 1 ]; then
+    fl_export_bundle "$RUN_DIR" || true
+  fi
   run_gates
   if ! ls tasks/failures/*.md > /dev/null 2>&1; then
     GREEN=1
@@ -766,7 +885,7 @@ done
 if [ "$GREEN" -ne 1 ]; then
   ST_SIMP="skipped (not green after ${FL_MAX_ITERS} iters)"
   render_status
-  err "gates still failing after ${FL_MAX_ITERS} iterations. See tasks/failures/ and tasks/logs/."
+  err "gates still failing after ${FL_MAX_ITERS} iterations. ${SEE_FAILURES}"
   OUTCOME="not-green"
   exit 1
 fi
@@ -799,7 +918,7 @@ else
   if ls tasks/failures/*.md > /dev/null 2>&1; then
     ST_SIMP="broke gates -> tasks/failures/"
     render_status
-    warn "code-simplify broke the gates. See tasks/failures/ and tasks/logs/."
+    warn "code-simplify broke the gates. ${SEE_FAILURES}"
     OUTCOME="broke-simplify"
     exit 1
   fi
@@ -809,5 +928,5 @@ fi
 render_status
 # Final summary in a green header (the one place a non-blue header is used).
 printf '%s==>%s %s%s%s\n' "$C_GREEN" "$C_RESET" "$C_BOLD" \
-  "DONE: ${BRANCH} is green. Review tasks/STATUS.md, then push and open the PR when ready." "$C_RESET"
+  "DONE: ${BRANCH} is green. Review ${SEE_STATUS}, then push and open the PR when ready." "$C_RESET"
 OUTCOME="green"
