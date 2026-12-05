@@ -3,12 +3,11 @@ name: ci
 on:
   push:
     branches: [main]
+  # Every PR runs every job, docs-only ones included: the lint job is what scans for
+  # secrets (gitleaks), lints markdown and checks the docs against the code
+  # (scripts/lint-docs.sh), and a path filter here would skip all of that — and
+  # leave required checks unreported — for exactly the PRs that change docs.
   pull_request:
-    # Skip lint + test on PRs that only touch docs/markdown — contributors are
-    # expected to run `make lint` (pre-commit) locally for those changes.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
   workflow_dispatch:
 
 permissions:
