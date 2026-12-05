@@ -37,13 +37,13 @@ issue #11 and are reusable for every issue — recreate only if missing.
   FL_PLAN_FILE=tasks/plan.md
   FL_RETROSPECTIVE=0
   FL_GATES='pre-commit run --all-files && bats --print-output-on-failure tests/'
-  FL_DOCKERFILE=docker/featureloop-base.Dockerfile
+  FL_DOCKERFILE=.devcontainer/Dockerfile
   ```
 
-- **`docker/featureloop-base.Dockerfile`** — the default container base can't run this
-  repo's pre-commit hooks (`markdownlint` needs Node ≥ 22.20, `actionlint`/`gitleaks`
-  need Go ≥ 1.25, the manifest hook needs `jq`). This base carries all of them; the
-  overlay adds claude + agent-skills on top.
+- **`.devcontainer/Dockerfile`** — the default container base can't run this repo's
+  pre-commit hooks (`markdownlint` needs Node ≥ 22.20, `actionlint`/`gitleaks` need
+  Go ≥ 1.25, the manifest hook needs `jq`). This base carries all of them; the overlay
+  adds claude + agent-skills on top.
 
 - **Prerequisites:** Docker running, and Claude Code OAuth creds in the macOS Keychain
   (`Claude Code-credentials`). There's no `ANTHROPIC_API_KEY`, so runs use `--auth oauth`.
@@ -92,8 +92,9 @@ git log  --oneline "origin/main..feature/$TICKET-$SLUG"
 git diff "origin/main..feature/$TICKET-$SLUG"
 ```
 
-The terminal prints `DONE: … is green` on success, or `STOP: gates still failing …` —
-in which case inspect `.worktrees/$TICKET/tasks/failures/*` and the matching log.
+The terminal prints `DONE: … is green` on success, or
+`Error: gates still failing after N iterations. See tasks/failures/ and tasks/logs/.` —
+both paths are relative to the worktree, `.worktrees/$TICKET`.
 
 ### 5. Push + open the PR
 
@@ -120,7 +121,7 @@ cd ".worktrees/$TICKET"
 
 # 3. Run the gates. The host may lack Node 22.20 / Go 1.25, so run them in the
 #    toolchain image for parity with CI:
-docker build -f ../../docker/featureloop-base.Dockerfile -t fl-gates ../../docker
+docker build -f ../../.devcontainer/Dockerfile -t fl-gates ../../.devcontainer
 docker run --rm -v "$PWD":/src:ro fl-gates bash -lc '
   git config --global --add safe.directory "*"
   git clone -q --no-hardlinks /src /work && cd /work

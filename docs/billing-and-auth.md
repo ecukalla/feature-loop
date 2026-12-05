@@ -1,77 +1,71 @@
 # Billing & auth
 
 feature-loop's engine runs **every phase as `claude -p`** — Claude Code's headless /
-"print" mode: build, test, security audit, simplify, and the retrospective
-(`bin/feature-loop:186,271,277,278,370`). How those runs are billed depends on the auth
-mode you pick when you launch `feature-loop-docker`.
+"print" mode: build, the test and security gates, simplify, and the retrospective. All of
+those calls go through the `fl_claude()` wrapper in `bin/feature-loop`. How they are
+billed depends on the auth mode you pick when you launch `feature-loop-docker`.
 
 Interrupting a run with Ctrl-C (or `SIGTERM`) still archives the run, but **skips** the
-retrospective so an abort never costs you a final billable call.
+retrospective so an abort never costs you a final model call.
+
+*Last verified against the source below: 2026-12-05.*
 
 ## The two auth modes
 
 | Mode | How you select it | Billed as |
 |------|-------------------|-----------|
-| API key | `ANTHROPIC_API_KEY=… feature-loop-docker …` | Anthropic API usage, at API rates |
-| Subscription (OAuth) | `feature-loop-docker --auth oauth …` | See the 2026-06-15 change below |
+| API key | `ANTHROPIC_API_KEY=… feature-loop-docker …` | API usage on the Claude Console organization that owns the key |
+| Subscription (OAuth) | `feature-loop-docker --auth oauth …` | Your Claude plan's usage limits |
 
-Running `/auto-feature` yourself *inside* a Claude Code TUI session is a different path —
-see [What is *not* affected](#what-is-not-affected).
+### `--auth oauth` (subscription)
 
-## Heads-up: the 2026-06-15 Agent SDK billing change
+When you are signed in with your Claude plan, `claude -p` and the Claude Agent SDK draw
+from your **subscription's usage limits**. The separate monthly credit announced for
+June 2026 is not in effect ([see below](#what-happened-to-the-2026-06-15-change)).
 
-Starting **15 June 2026**, Anthropic moves *programmatic* Claude usage — the **Claude
-Agent SDK**, **`claude -p`**, and **Claude Code GitHub Actions** — **off your Pro/Max
-subscription's usage limits** and onto a **separate monthly credit**, metered at **full
-API rates**:
+The loop makes several `claude -p` calls per iteration (build, two gates) for up to
+`FL_MAX_ITERS` iterations, so a few large runs can use a meaningful share of those
+limits.
 
-| Plan | Monthly programmatic credit |
-|------|------|
-| Pro | $20 |
-| Max 5× | $100 |
-| Max 20× | $200 |
-| Team Standard | $20 / seat |
-| Team Premium | $100 / seat |
+### `ANTHROPIC_API_KEY` (API key)
 
-- The credit **does not roll over** — it resets at the start of each billing cycle.
-- You **claim it once** through your Claude account; after that it refreshes
-  automatically. Team / Enterprise admins receive an email to claim before 15 June 2026.
-- When the credit runs out, further usage bills at **full API rates** through an opt-in
-  **"usage credits"** toggle — or is **rejected** if you leave that toggle off.
+Runs bill as API usage, at API rates, to the Console organization the key belongs to.
+This keeps loop spend separate from your subscription limits.
 
-### What this means for feature-loop
+Since 2026-10-07, Max, Ultra and Team plans include **monthly API credits**. They apply
+to `claude -p` and Agent SDK usage only when it runs with an API key from the Console
+organization **linked to that plan** — that is, on this path, not on `--auth oauth`. The
+amounts are not repeated here; follow the link under [Source](#source).
 
-Because the engine is entirely `claude -p`, **every** feature-loop run is programmatic
-usage:
+### Running `/auto-feature` inside Claude Code
 
-- **`--auth oauth` (subscription).** Before 15 June 2026 these runs drew from your plan's
-  normal usage limits. **After 15 June 2026 they draw from the separate monthly Agent SDK
-  credit above, then bill at full API rates** once it is exhausted. feature-loop loops
-  build → gates → fix (several `claude -p` calls per iteration, up to `FL_MAX_ITERS`), so
-  a handful of large runs can consume a month's credit. `feature-loop-docker` prints a
-  one-line reminder to stderr on each `--auth oauth` run; set `FL_NO_BILLING_NOTICE=1` to
-  silence it.
-- **`ANTHROPIC_API_KEY` (API key).** Unchanged — these runs were always billed at API
-  rates and never drew from a subscription.
+The `/auto-feature` command only *launches* `feature-loop-docker`. The interactive
+session's own (small) part is billed however that session is signed in; the loop's
+phases still run as `claude -p` inside the container and are billed by the runner's auth
+mode above — `--auth key` unless you pass `--auth oauth`.
 
-### What is *not* affected
+## What happened to the 2026-06-15 change
 
-Interactive Claude Code — the terminal / IDE TUI, including running `/auto-feature`
-yourself inside a Claude Code session — **keeps using your subscription usage limits** as
-before. Only headless `claude -p` / Agent SDK usage moves to the separate credit.
+Earlier versions of this page, the README, and a notice printed by `feature-loop-docker`
+said that from 15 June 2026 `--auth oauth` runs would move off subscription limits onto a
+separate monthly Agent SDK credit billed at API rates. **Anthropic paused that change**,
+and it is not in effect. The notice has been removed; `FL_NO_BILLING_NOTICE`, which
+silenced it, is now ignored.
 
-## What to do
+## Keeping usage down
 
-1. **Claim your programmatic credit** once it appears in your Claude account (watch for
-   Anthropic's notice before 15 June 2026).
-2. **Decide on the "usage credits" toggle.** On → overflow bills at API rates and runs
-   keep working; off → runs fail once the monthly credit is spent.
-3. **Want predictable, decoupled billing?** Run feature-loop with an explicit
-   `ANTHROPIC_API_KEY` instead of `--auth oauth`. That path is unchanged and keeps your
-   loop spend separate from your subscription.
-4. **Watch your spend.** Lower `FL_MAX_ITERS` and keep `$FL_GATES` fast to reduce the
-   number of `claude -p` iterations per run.
+1. **Bound the loop.** Lower `FL_MAX_ITERS`, and keep `$FL_GATES` fast so failures
+   surface early.
+2. **Cap each phase.** `FL_MAX_BUDGET_USD` passes `--max-budget-usd` to every
+   `claude -p` call; `FL_PHASE_TIMEOUT` bounds each by wall-clock.
+3. **Skip the reflection.** `FL_RETROSPECTIVE=0` saves one call per run.
+4. **Want loop spend separate from your subscription?** Use `ANTHROPIC_API_KEY` instead
+   of `--auth oauth`.
+
+See [`featureloop-config.md`](featureloop-config.md) for these variables.
 
 ## Source
 
 - [Anthropic Help Center — Use the Claude Agent SDK with your Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+  — the "Update June 15, 2026" and "Update October 7, 2026" notes. Billing policy changes;
+  if this page and that article disagree, the article is right.

@@ -12,6 +12,31 @@ All notable changes to this project are documented here. The format follows
   `bats --version`. When `ubuntu-latest` moved to 26.04 (bats 1.13.0) the "interrupted run
   (SIGINT) skips the billable retrospective" test began failing on every PR; this restores
   the last known-good environment until the cause is fixed in #157. (#83)
+- `ROADMAP.md` is now a pointer to the GitHub issues that carry the planned work, instead
+  of a checklist that had gone stale (it still listed publishing the repo as open). (#152)
+
+### Removed
+
+- The billing notice `feature-loop-docker` printed on every `--auth oauth` run. It warned
+  that headless runs bill from a separate monthly Agent SDK credit as of 2026-06-15;
+  Anthropic paused that change, so the warning was wrong. `FL_NO_BILLING_NOTICE`, which
+  silenced it, is now ignored. (#151)
+
+### Fixed
+
+- `docs/billing-and-auth.md`, the README billing callout and the runner's `--help` text
+  stated the paused 2026-06-15 billing change as fact. They now describe current
+  behaviour — `--auth oauth` runs draw from the plan's usage limits — carry a
+  "last verified" date, and cite `fl_claude()` instead of stale engine line numbers. (#151)
+- `docs/featureloop-config.md` listed `.devcontainer/Dockerfile` as the default for
+  `FL_DOCKERFILE`. The default is unset, falling back to `node:22-bookworm-slim`. (#70)
+- `docs/working-an-issue.md` pointed at a `docker/featureloop-base.Dockerfile` that does
+  not exist, so its setup snippet and manual gate build could not be run as written; it
+  now uses `.devcontainer/Dockerfile`. (#71)
+- `docs/working-an-issue.md` quoted a `STOP:` failure line the engine never prints; it
+  now quotes the real `Error: gates still failing after N iterations. …` message. (#89)
+- `commands/auto-feature.md` listed `ANTHROPIC_API_KEY` as a hard prerequisite. It now
+  documents both auth modes and accepts `--auth oauth` in its argument hint. (#91)
 
 ## [0.5.4] — 2026-05-31
 

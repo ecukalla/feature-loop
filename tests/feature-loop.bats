@@ -462,6 +462,38 @@ EOF
   [ "$canary_intact" -eq 1 ]
 }
 
+# --- --auth oauth no longer prints a billing notice ----------------------------------
+
+@test "feature-loop-docker --auth oauth prints no billing notice; FL_NO_BILLING_NOTICE is ignored" {
+  # The notice warned about the 2026-06-15 Agent SDK billing change, which Anthropic
+  # paused. It must be gone, and the env var that silenced it must stay harmless.
+  stub="$(mktemp -d)"
+  work="$(mktemp -d)"
+  _stub_docker_logging_args "$stub" "$work"
+  echo '{"fake":"oauth-creds"}' > "$work/creds.json"
+  (cd "$work" && git init -q && echo 'FL_GATES=true' > .featureloop)
+
+  cd "$work"
+  PATH="$stub:$PATH" FL_OAUTH_CREDS="$work/creds.json" FL_ARCHIVE_DIR="$work/archive" \
+    run "$FLD" --auth oauth TKT slug
+  plain_status="$status"
+  plain_output="$output"
+  PATH="$stub:$PATH" FL_OAUTH_CREDS="$work/creds.json" FL_ARCHIVE_DIR="$work/archive" \
+    FL_NO_BILLING_NOTICE=1 run "$FLD" --auth oauth TKT slug
+  silenced_status="$status"
+  # Positive control: the stubbed run really reached `docker run` with the creds mount.
+  reached_run=0
+  grep -q 'creds.json:/home/fluser/.claude/.credentials.json' "$work/docker.log" && reached_run=1
+
+  cd "$REPO_ROOT"
+  rm -rf "$stub" "$work"
+  [ "$plain_status" -eq 0 ]
+  [ "$silenced_status" -eq 0 ]
+  [ "$reached_run" -eq 1 ]
+  [[ "$plain_output" != *"2026-06-15"* ]]
+  [[ "$plain_output" != *"WARNING"* ]]
+}
+
 # --- FL_ARCHIVE_DIR coupling between host runner and in-container engine -------------
 
 @test "feature-loop-docker bind-mounts FL_ARCHIVE_DIR from .featureloop and pins the in-container path" {
