@@ -296,14 +296,19 @@ _import() { # <run-id>
   [ "$(git -C "$SRC" show feature/TKT-slug:built-1.txt)" = "built 1" ]
 }
 
-@test "FL_SRC_DIR: the status board can be read from the archive while the run is going" {
-  # The gate passes only if, mid-run, the archive already shows the build as finished.
+@test "FL_SRC_DIR: status and phase logs can be followed from the archive during the run" {
+  # The gate passes only if, mid-run, the archive already shows the build as finished
+  # and already holds the build phase's log.
   cat >> "$SRC/.featureloop" << EOF
-FL_GATES='grep -q "done (it.1)" "$ARC/runs/TKT-run1/STATUS.md"'
+FL_GATES='grep -q "done (it.1)" "$ARC/runs/TKT-run1/STATUS.md" && test -f "$ARC/runs/TKT-run1/logs/build-1.log"'
 EOF
 
   _run_isolated TKT-run1
   [ "$status" -eq 0 ]
+  # ...and the logs are still there, as plain files, once the clone is gone.
+  [ -f "$ARC/runs/TKT-run1/logs/build-1.log" ]
+  [ ! -L "$ARC/runs/TKT-run1/logs" ]
+  [ -f "$ARC/runs/TKT-run1/logs/simplify.log" ]
 }
 
 @test "FL_SRC_DIR: an archive that cannot be written stops the run before any work" {

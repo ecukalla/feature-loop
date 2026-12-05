@@ -49,6 +49,22 @@ jobs:
       - run: bats --version
       - run: bats --print-output-on-failure tests/
 
+  e2e-docker:
+    # The only job that runs the real container; every other test stubs `docker`. It
+    # builds the overlay image and checks the workspace isolation end to end: the
+    # read-only mount holds, a repo owned by another user can be cloned, and the run's
+    # branch is imported on the host — also after a SIGTERM. Zero tokens: the "agent"
+    # is a script in the fixture repo. See tests/e2e-docker.bats (ISSUE-133).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
+      - run: docker version
+      - run: bats --print-output-on-failure tests/e2e-docker.bats
+        env:
+          FL_E2E_DOCKER: "1"
+
   validate-plugin:
     runs-on: ubuntu-latest
     steps:

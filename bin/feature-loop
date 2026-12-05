@@ -236,20 +236,37 @@ INTERRUPTED=0
 # time, because the agent can move refs in the workspace.
 SRC_TIPS=""
 
+# The command git runs on the serving side of a fetch from the source. A mounted repo is
+# usually owned by another uid, and git then refuses to serve it ("dubious ownership")
+# until it is told that repo is safe. Said here, it holds for the serving process of one
+# command — unlike a global safe.directory, which would also cover everything the agent
+# runs, and unlike `-c` on the fetching side, which git does not pass on. Both the
+# worktree and its git dir are named: which one git checks depends on its version.
+# (Single quotes on purpose: the shell git starts expands FL_SRC_SAFE, so a path with
+# spaces or quotes needs no escaping here.)
+readonly SRC_UPLOAD_PACK='git -c safe.directory="$FL_SRC_SAFE" -c safe.directory="$FL_SRC_SAFE/.git" upload-pack'
+
+# fl_from_source <dir> <fetch|ls-remote> <args...> — read from the source repo.
+fl_from_source() {
+  local dir="$1" sub="$2"
+  shift 2
+  FL_SRC_SAFE="$REPO_ROOT" git -C "$dir" "$sub" --upload-pack="$SRC_UPLOAD_PACK" "$@"
+}
+
 # Isolated mode: build a private clone of the read-only source at <dir>, on the feature
 # branch. It takes exactly two things from the source: the base as the source last saw it
 # (origin/<base> — the docker runner fetches it before the run) and, when an earlier run
 # left one, the feature branch, so a not-green run is continued instead of restarted.
-# The source is only ever read — `git fetch <path>`, `git ls-remote <path>` and its config
-# file. Git is never run inside it, so it needs no safe.directory entry.
+# The source is only ever read: fetch and ls-remote (served by upload-pack, which runs no
+# hooks) and its config file. Git is never run inside it.
 fl_clone_source() {
   local dest="$1" base="refs/remotes/origin/$FL_BASE_BRANCH" head="refs/heads/$BRANCH" k v
   git init -q "$dest"
-  git -C "$dest" fetch -q --no-tags "$REPO_ROOT" "+$base:$base" ||
+  fl_from_source "$dest" fetch -q --no-tags "$REPO_ROOT" "+$base:$base" ||
     die "cannot read origin/$FL_BASE_BRANCH from $REPO_ROOT — run 'git fetch origin $FL_BASE_BRANCH' there first"
   SRC_TIPS="$(git -C "$dest" rev-parse "$base")"
-  if [ -n "$(git ls-remote "$REPO_ROOT" "$head")" ]; then
-    git -C "$dest" fetch -q --no-tags "$REPO_ROOT" "+$head:$head"
+  if [ -n "$(fl_from_source "$dest" ls-remote "$REPO_ROOT" "$head")" ]; then
+    fl_from_source "$dest" fetch -q --no-tags "$REPO_ROOT" "+$head:$head"
     SRC_TIPS="$SRC_TIPS $(git -C "$dest" rev-parse "$head")"
     git -C "$dest" checkout -q "$BRANCH"
   else
@@ -294,6 +311,12 @@ else
   WT_LABEL="\`$WT_DIR\`"
 fi
 cd "$WT_DIR"
+if [ "$ISOLATED" -eq 1 ] && [ ! -e tasks/logs ]; then
+  # Phase logs are written straight into the run's archive dir, so they can be followed
+  # from the host while the run is going. The agent still reads them at tasks/logs/.
+  mkdir -p tasks "$RUN_DIR/logs"
+  ln -s "$RUN_DIR/logs" tasks/logs
+fi
 mkdir -p tasks/logs tasks/failures
 cp "$REPO_ROOT/$FL_PLAN_FILE" tasks/plan.md
 [ -f "$REPO_ROOT/tasks/todo.md" ] && cp "$REPO_ROOT/tasks/todo.md" tasks/todo.md || true
@@ -624,6 +647,8 @@ archive_run() {
   # Carry the artefacts that survive worktree teardown.
   [ -f tasks/STATUS.md ] && cp tasks/STATUS.md "$arc_dir/" 2> /dev/null || true
   [ -f tasks/retrospective.md ] && cp tasks/retrospective.md "$arc_dir/" 2> /dev/null || true
+  # (In isolated mode tasks/logs is a link into $arc_dir: the logs are already there, and
+  # this copy is a no-op.)
   [ -d tasks/logs ] && cp -R tasks/logs "$arc_dir/" 2> /dev/null || true
   [ -d tasks/failures ] && cp -R tasks/failures "$arc_dir/" 2> /dev/null || true
 
