@@ -31,6 +31,11 @@ feature-loop PROJ-123 add-rollup-metric
  └ live state in <worktree>/tasks/STATUS.md
 ```
 
+Under `feature-loop-docker` step 1 is a private clone inside the container: your repo is
+mounted **read-only**, the branch comes back as a git bundle that the runner imports
+into a worktree on the host, and the live state is in the run's archive directory
+(`~/.feature-loop/runs/<RUN_ID>/`). See [SECURITY.md](SECURITY.md).
+
 Gates 3–5 are read-only; `/build` is the only writer. That single-writer invariant
 is what makes the parallelism safe.
 

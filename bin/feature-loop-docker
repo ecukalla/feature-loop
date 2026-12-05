@@ -13,6 +13,12 @@
 #   FL_DOCKERFILE            .featureloop — your Dockerfile to build as the base
 #   default                  a neutral PUBLIC image (node:22-bookworm-slim)
 #
+# The container never gets a writable view of your repo (ISSUE-133). It is mounted
+# read-only; the engine works in a private clone inside the container and leaves the
+# feature branch as a git bundle in the run's archive dir. This script, on the host,
+# fetches the base before the run and imports that bundle after it — into
+# feature/<TICKET>-<slug> and a worktree at FL_WT_DIR.
+#
 # Usage: feature-loop-docker [--image REF] [--auth oauth|key] <TICKET> <slug>
 #
 # Auth modes:
@@ -137,6 +143,7 @@ TOOL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FL_IMAGE="${FL_IMAGE:-}"
 FL_DOCKERFILE="${FL_DOCKERFILE:-}"
 FL_DEFAULT_BASE="${FL_DEFAULT_BASE:-node:22-bookworm-slim}"
+FL_BASE_BRANCH="${FL_BASE_BRANCH:-main}"
 # shellcheck disable=SC1091
 [ "$NO_CONFIG" -eq 0 ] && [ -f "$REPO_ROOT/.featureloop" ] && . "$REPO_ROOT/.featureloop"
 
@@ -146,6 +153,16 @@ FL_DEFAULT_BASE="${FL_DEFAULT_BASE:-node:22-bookworm-slim}"
 
 # Resolve auth mode: API key (default) or OAuth via Claude.ai subscription.
 AUTH="${AUTH:-key}"
+case "$AUTH" in
+  key | oauth) ;;
+  *) die "invalid --auth: '$AUTH' (use 'key' or 'oauth')" ;;
+esac
+
+# The container reads the repo through a mount of this one directory. A linked worktree's
+# .git is a file naming a host path outside it, which the container cannot follow.
+[ -d "$REPO_ROOT/.git" ] ||
+  die "run feature-loop-docker from the repo's main checkout, not a linked worktree: $REPO_ROOT"
+
 DOCKER_AUTH_ARGS=()
 case "$AUTH" in
   key)
@@ -174,9 +191,6 @@ case "$AUTH" in
     fi
     DOCKER_AUTH_ARGS+=(-v "$FL_OAUTH_CREDS:/home/fluser/.claude/.credentials.json:rw")
     ;;
-  *)
-    die "invalid --auth: '$AUTH' (use 'key' or 'oauth')"
-    ;;
 esac
 
 # 1) resolve the base you brought
@@ -199,8 +213,7 @@ validate_image "base image" "$BASE_IMAGE"
 # 2) wrap it with the feature-loop overlay (claude + plugin + engine), cached
 RUN_IMAGE="feature-loop-run:${TICKET}"
 CTX="$(mktemp -d)"
-# Clean up on early exits AND on signals — we explicitly clean before `exec` below,
-# since EXIT traps don't fire when bash is replaced by exec.
+# Clean up on early exits AND on signals; the normal path cleans up explicitly below.
 trap 'rm -rf "$CTX"' EXIT INT TERM
 cp "$TOOL_ROOT/bin/feature-loop" "$CTX/feature-loop"
 cp "$TOOL_ROOT/docker/overlay-bootstrap.sh" "$CTX/overlay-bootstrap.sh"
@@ -211,7 +224,7 @@ COPY overlay-bootstrap.sh /usr/local/bin/fl-bootstrap
 RUN chmod +x /usr/local/bin/feature-loop /usr/local/bin/fl-bootstrap \\
  && /usr/local/bin/fl-bootstrap
 USER fluser
-WORKDIR /workspace
+WORKDIR /home/fluser
 EOF
 echo "==> applying feature-loop overlay"
 docker build -t "$RUN_IMAGE" "$CTX"
@@ -236,21 +249,99 @@ done
 [ -n "$TTY" ] && [ -n "${TERM:-}" ] && DISPLAY_ENV_ARGS+=(-e TERM)
 
 echo "==> running feature-loop for ${TICKET} (${SLUG})"
-# Pass TICKET and SLUG as positional args, not via shell interpolation — even with
-# IDENT_RE blocking quotes, the positional form removes the dependency on regex
-# correctness for safety (defense in depth).
+# TICKET and SLUG reach the engine as plain arguments of the container command — no
+# shell in between to interpolate them, whatever IDENT_RE lets through.
 # FL_ARCHIVE_DIR is the host-side path (from .featureloop or env); the bind-mount and
 # the `-e` override together guarantee the engine inside the container writes into the
 # mount regardless of what .featureloop sets.
 FL_ARCHIVE_DIR="${FL_ARCHIVE_DIR:-$HOME/.feature-loop}"
 mkdir -p "$FL_ARCHIVE_DIR"
 
-exec docker run --rm -i $TTY \
+# 4) the hand-off (ISSUE-133). Everything that touches this repo happens here, on the
+# host, as you: fetch the base before the run, import the run's bundle after it.
+BRANCH="feature/${TICKET}-${SLUG}"
+WT_DIR="${FL_WT_DIR:-$REPO_ROOT/.worktrees/$TICKET}"
+RUN_ID="${TICKET}-$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_DIR="$FL_ARCHIVE_DIR/runs/$RUN_ID"
+
+# Say on stderr why an import was refused.
+refuse() { echo "feature-loop-docker: $*" >&2; }
+
+# Bring the run's result into this repo: fetch the feature branch from the bundle the
+# container left, then create the worktree or fast-forward the one that exists. The
+# bundle is input from the container. `git fetch` verifies it (a well-formed bundle whose
+# prerequisite commits this repo has) before taking objects from it, only the one branch
+# is asked for, and all it can do is add commits to that branch — fast-forward only,
+# never over your own commits or files. Hooks and config cannot travel in a bundle.
+import_branch() {
+  local bundle="$1" ref="refs/heads/$BRANCH" tip
+  if [ ! -e "$bundle" ]; then
+    echo "==> the run left no new commits to import"
+    return 0
+  fi
+  git -C "$REPO_ROOT" fetch -q --no-tags "$bundle" "$ref" || {
+    refuse "git could not fetch $ref from $bundle"
+    return 1
+  }
+  tip="$(git -C "$REPO_ROOT" rev-parse -q --verify 'FETCH_HEAD^{commit}')" || return 1
+  if [ ! -d "$WT_DIR" ]; then
+    git -C "$REPO_ROOT" show-ref --verify -q "$ref" ||
+      git -C "$REPO_ROOT" branch --no-track "$BRANCH" "$tip" || return 1
+    git -C "$REPO_ROOT" worktree add -q "$WT_DIR" "$BRANCH" || return 1
+  fi
+  [ "$(git -C "$WT_DIR" symbolic-ref -q HEAD 2> /dev/null)" = "$ref" ] || {
+    refuse "$WT_DIR is not a worktree on $BRANCH"
+    return 1
+  }
+  git -C "$WT_DIR" merge -q --ff-only "$tip" || {
+    refuse "$BRANCH in $WT_DIR could not be fast-forwarded to the run's result"
+    return 1
+  }
+  echo "==> imported $BRANCH into $WT_DIR"
+}
+
+# Keep the worktree dir and the plan/run artefacts out of `git status` in this checkout.
+EXCLUDE="$REPO_ROOT/.git/info/exclude"
+mkdir -p "$(dirname "$EXCLUDE")"
+touch "$EXCLUDE"
+grep -qxF '.worktrees/' "$EXCLUDE" || echo '.worktrees/' >> "$EXCLUDE"
+grep -qxF 'tasks/' "$EXCLUDE" || echo 'tasks/' >> "$EXCLUDE"
+
+# The engine starts from origin/<base> as this repo has it. The container can neither
+# write here nor is it given your git credentials, so the fetch happens on the host.
+echo "==> fetching origin/$FL_BASE_BRANCH"
+git -C "$REPO_ROOT" fetch -q origin "$FL_BASE_BRANCH" ||
+  die "could not fetch origin/$FL_BASE_BRANCH — the run starts from that ref"
+
+echo "==> live status: $RUN_DIR/STATUS.md"
+# Stay alive through Ctrl-C / TERM so the import below still runs: docker passes the
+# signal on to the engine, which archives and bundles what it has before it exits.
+trap : INT TERM
+rc=0
+docker run --rm -i $TTY \
   "${DOCKER_AUTH_ARGS[@]}" \
   ${DISPLAY_ENV_ARGS[@]+"${DISPLAY_ENV_ARGS[@]}"} \
   -e FL_ARCHIVE_DIR=/home/fluser/.feature-loop \
-  -v "$REPO_ROOT:/workspace" -w /workspace \
+  -e FL_SRC_DIR=/src \
+  -e "FL_RUN_ID=$RUN_ID" \
+  -v "$REPO_ROOT:/src:ro" \
   -v "$FL_ARCHIVE_DIR:/home/fluser/.feature-loop:rw" \
   "$RUN_IMAGE" \
-  bash -c 'git config --global --add safe.directory "*" && exec feature-loop "$1" "$2"' \
-  feature-loop-entry "$TICKET" "$SLUG"
+  feature-loop "$TICKET" "$SLUG" || rc=$?
+trap - INT TERM
+
+if ! import_branch "$RUN_DIR/branch.bundle"; then
+  cat >&2 << EOF
+feature-loop-docker: the run's branch was not imported. None of your commits or files
+were changed. The bundle is left at:
+  $RUN_DIR/branch.bundle
+If it is intact you can take its commits under another name:
+  git fetch "$RUN_DIR/branch.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH-run"
+EOF
+  [ "$rc" -ne 0 ] || rc=1
+fi
+if [ -f "$RUN_DIR/uncommitted.patch" ]; then
+  echo "==> the run also left uncommitted edits: $RUN_DIR/uncommitted.patch"
+fi
+echo "==> run artefacts (STATUS.md, logs/, failures/): $RUN_DIR"
+exit "$rc"
