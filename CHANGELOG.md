@@ -6,8 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/lint-docs.sh`, a zero-token docs-drift check wired in as a pre-commit hook (and
+  so into CI's `lint` job). It fails when a doc names a repo path that is not tracked,
+  cites a `path:<line>` line number, or when the `FL_*` table in
+  `docs/featureloop-config.md` disagrees with what the `bin/` scripts read — a variable
+  missing from either side, or a documented default that differs from the code's literal
+  default. Deliberate exceptions go in `scripts/lint-docs.allow`. (#153)
+- `docs/featureloop-config.md` now documents `FL_DEFAULT_BASE`, `FL_DRY_RUN`, `FL_CLAUDE`
+  and `FL_OAUTH_CREDS`, which the scripts read but the table omitted. (#153)
+
 ### Changed
 
+- CI: every job now runs on every pull request. The workflow-level `paths-ignore` skipped
+  `lint`, `test` and `validate-plugin` alike on docs-only PRs, so secret scanning,
+  markdownlint and the new docs check never ran on the changes they exist for. (#82)
 - CI: the `test` job is pinned to the `ubuntu-24.04` runner with `bats=1.10.0-1`, and logs
   `bats --version`. When `ubuntu-latest` moved to 26.04 (bats 1.13.0) the "interrupted run
   (SIGINT) skips the billable retrospective" test began failing on every PR; this restores
