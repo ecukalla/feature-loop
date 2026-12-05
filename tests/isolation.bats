@@ -365,7 +365,7 @@ EOF
 
 @test "feature-loop-docker fetches the base on the host before the run" {
   # The remote moves on after the source last fetched it.
-  git clone -q "$TMP/upstream.git" "$TMP/teammate"
+  git clone -q --branch main "$TMP/upstream.git" "$TMP/teammate"
   echo more > "$TMP/teammate/more.txt"
   git -C "$TMP/teammate" add more.txt
   git -C "$TMP/teammate" -c user.email=t@t -c user.name=t commit -qm "feat: more"
