@@ -1,6 +1,6 @@
 ---
 description: Autonomous build→verify→fix loop in a container (build, test, CI gates, security, simplify)
-argument-hint: [--auth oauth] <TICKET> <slug>
+argument-hint: "[--auth oauth] <TICKET> <slug>"
 ---
 
 Run the feature-loop orchestrator in its container against the current repo. It builds
