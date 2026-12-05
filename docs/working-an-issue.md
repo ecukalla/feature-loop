@@ -105,8 +105,8 @@ the run made are on the branch, in `.worktrees/$TICKET`. If a phase was cut off 
 edits it had not committed, they are saved next to the logs as `uncommitted.patch`;
 `git apply` it in the worktree to pick them up.
 
-If the runner says the branch was **not imported**, your repo was left as it was — it
-only ever fast-forwards, and will not write over commits or files of yours. The message
+If the runner says the branch was **not imported**, none of your commits or files were
+changed — it only ever fast-forwards, and will not write over what is yours. The message
 names the bundle and the `git fetch` that takes its commits under another branch name.
 
 ### 5. Push + open the PR

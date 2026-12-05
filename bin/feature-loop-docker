@@ -153,6 +153,16 @@ FL_BASE_BRANCH="${FL_BASE_BRANCH:-main}"
 
 # Resolve auth mode: API key (default) or OAuth via Claude.ai subscription.
 AUTH="${AUTH:-key}"
+case "$AUTH" in
+  key | oauth) ;;
+  *) die "invalid --auth: '$AUTH' (use 'key' or 'oauth')" ;;
+esac
+
+# The container reads the repo through a mount of this one directory. A linked worktree's
+# .git is a file naming a host path outside it, which the container cannot follow.
+[ -d "$REPO_ROOT/.git" ] ||
+  die "run feature-loop-docker from the repo's main checkout, not a linked worktree: $REPO_ROOT"
+
 DOCKER_AUTH_ARGS=()
 case "$AUTH" in
   key)
@@ -181,15 +191,7 @@ case "$AUTH" in
     fi
     DOCKER_AUTH_ARGS+=(-v "$FL_OAUTH_CREDS:/home/fluser/.claude/.credentials.json:rw")
     ;;
-  *)
-    die "invalid --auth: '$AUTH' (use 'key' or 'oauth')"
-    ;;
 esac
-
-# The container reads the repo through a mount of this one directory. A linked worktree's
-# .git is a file naming a host path outside it, which the container cannot follow.
-[ -d "$REPO_ROOT/.git" ] ||
-  die "run feature-loop-docker from the repo's main checkout, not a linked worktree: $REPO_ROOT"
 
 # 1) resolve the base you brought
 if [ -n "$CLI_IMAGE" ]; then
@@ -330,8 +332,8 @@ trap - INT TERM
 
 if ! import_branch "$RUN_DIR/branch.bundle"; then
   cat >&2 << EOF
-feature-loop-docker: the run's branch was not imported; your repo is as it was.
-The bundle is left at:
+feature-loop-docker: the run's branch was not imported. None of your commits or files
+were changed. The bundle is left at:
   $RUN_DIR/branch.bundle
 If it is intact you can take its commits under another name:
   git fetch "$RUN_DIR/branch.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH-run"
