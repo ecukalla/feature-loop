@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- CI: the `test` job is pinned to the `ubuntu-24.04` runner with `bats=1.10.0-1`, and logs
+  `bats --version`. When `ubuntu-latest` moved to 26.04 (bats 1.13.0) the "interrupted run
+  (SIGINT) skips the billable retrospective" test began failing on every PR; this restores
+  the last known-good environment until the cause is fixed in #157. (#83)
+
 ## [0.5.4] — 2026-05-31
 
 ### Fixed

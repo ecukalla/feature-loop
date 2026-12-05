@@ -37,10 +37,17 @@ jobs:
       - run: pre-commit run --all-files --show-diff-on-failure
 
   test:
-    runs-on: ubuntu-latest
+    # Pinned on purpose — do not move back to ubuntu-latest without fixing the cause.
+    # When ubuntu-latest moved to 26.04 (apt bats 1.13.0), the "interrupted run (SIGINT)
+    # skips the billable retrospective" test started failing on every PR; the last
+    # green run was on 24.04 with bats 1.10.0. Runner image and bats are pinned together
+    # so the test environment only changes by an edit to this file. See #157.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6.0.3
-      - run: sudo apt-get update && sudo apt-get install -y bats
+      - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
+      # Record the exact version in the log so drift is visible.
+      - run: bats --version
       - run: bats --print-output-on-failure tests/
 
   validate-plugin:
