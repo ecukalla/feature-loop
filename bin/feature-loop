@@ -267,10 +267,10 @@ fl_clone_source() {
 
 if [ "$ISOLATED" -eq 1 ]; then
   # Fail before any work is paid for: the archive is the only way the result gets out.
-  { mkdir -p "$RUN_DIR" 2> /dev/null && [ -w "$RUN_DIR" ]; } ||
+  mkdir -p "$RUN_DIR" 2> /dev/null ||
     die "cannot write the run archive at $RUN_DIR — an isolated run has no other way to hand back its result"
   # Scratch, never configurable: it is deleted when the run exits (see on_exit).
-  SCRATCH="$(mktemp -d)"
+  SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/feature-loop.XXXXXX")"
   WT_DIR="$SCRATCH/$TICKET"
   fl_clone_source "$WT_DIR"
   WT_LABEL="isolated clone, discarded on exit — the branch is exported as \`branch.bundle\`"
