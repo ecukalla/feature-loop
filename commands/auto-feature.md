@@ -26,5 +26,8 @@ such as `--auth oauth` are passed through as given:
 "${CLAUDE_PLUGIN_ROOT}/bin/feature-loop-docker" $ARGUMENTS
 ```
 
-When it finishes, read `<worktree>/tasks/STATUS.md` and summarize the result: which
-phases passed, how many iterations it took, and the branch to review.
+When it finishes, the runner prints a `run artefacts` line naming the run's archive
+directory. Read `STATUS.md` there and summarize the result: which phases passed, how many
+iterations it took, and the branch and worktree to review (the `imported … into …` line).
+If the runner reports that the branch was not imported, say so and relay its instructions
+instead of retrying.
