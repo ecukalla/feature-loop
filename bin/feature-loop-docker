@@ -179,6 +179,22 @@ esac
 [ -d "$REPO_ROOT/.git" ] ||
   die "run feature-loop-docker from the repo's main checkout, not a linked worktree: $REPO_ROOT"
 
+# What this run makes on the host is deleted however it ends: the overlay build context
+# and, on macOS, the OAuth token copied out of the Keychain (#60). Bash 3.2 skips the
+# EXIT trap when Ctrl-C kills the script, so INT and TERM exit to reach it.
+CTX=""
+CREDS_TMP=""
+cleanup() {
+  [ -z "$CTX" ] || rm -rf "$CTX"
+  [ -z "$CREDS_TMP" ] || rm -f "$CREDS_TMP"
+}
+exit_on_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+trap cleanup EXIT
+exit_on_signals
+
 DOCKER_AUTH_ARGS=()
 case "$AUTH" in
   key)
@@ -195,9 +211,11 @@ case "$AUTH" in
         # mktemp gives us an unpredictable name with 0600 perms, so a hostile
         # local user can't pre-create a symlink at a known path to redirect the
         # Keychain dump. Use an explicit template (portable across BSD + GNU
-        # mktemp — GNU rejects a -t prefix without X's).
-        FL_OAUTH_CREDS="$(mktemp "${TMPDIR:-/tmp}/fl-claude-creds.XXXXXXXX")" ||
+        # mktemp — GNU rejects a -t prefix without X's). Only this copy is ever deleted
+        # (CREDS_TMP), never a credentials file of yours.
+        CREDS_TMP="$(mktemp "${TMPDIR:-/tmp}/fl-claude-creds.XXXXXXXX")" ||
           die "couldn't create a temp file for OAuth credentials."
+        FL_OAUTH_CREDS="$CREDS_TMP"
         security find-generic-password -s "Claude Code-credentials" -w \
           > "$FL_OAUTH_CREDS" 2> /dev/null ||
           die "couldn't read 'Claude Code-credentials' from macOS Keychain — run 'claude /login' first, or set FL_OAUTH_CREDS to a credentials file path."
@@ -228,9 +246,7 @@ validate_image "base image" "$BASE_IMAGE"
 
 # 2) wrap it with the feature-loop overlay (claude + plugin + engine), cached
 RUN_IMAGE="feature-loop-run:${TICKET}"
-CTX="$(mktemp -d)"
-# Clean up on early exits AND on signals; the normal path cleans up explicitly below.
-trap 'rm -rf "$CTX"' EXIT INT TERM
+CTX="$(mktemp -d)" # cleanup removes it if the build stops early
 cp "$TOOL_ROOT/bin/feature-loop" "$CTX/feature-loop"
 cp "$TOOL_ROOT/docker/overlay-bootstrap.sh" "$CTX/overlay-bootstrap.sh"
 # CLAUDE_CODE_VERSION reaches the bootstrap as a build arg. Declared before the RUN, a new
@@ -248,7 +264,6 @@ EOF
 echo "==> applying feature-loop overlay"
 docker build --build-arg "CLAUDE_CODE_VERSION=$CLAUDE_CODE_VERSION" -t "$RUN_IMAGE" "$CTX"
 rm -rf "$CTX"
-trap - EXIT INT TERM
 
 # 3) run the loop as the non-root user the overlay created
 TTY=""
@@ -347,7 +362,7 @@ docker run --rm -i $TTY \
   -v "$FL_ARCHIVE_DIR:/home/fluser/.feature-loop:rw" \
   "$RUN_IMAGE" \
   feature-loop "$TICKET" "$SLUG" || rc=$?
-trap - INT TERM
+exit_on_signals
 
 if ! import_branch "$RUN_DIR/branch.bundle"; then
   cat >&2 << EOF
