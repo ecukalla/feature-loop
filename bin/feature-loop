@@ -9,7 +9,8 @@
 #   1. worktree off origin/<base> on feature/<TICKET>-<slug>
 #   2. /build         (the ONLY writer) ← plan + tasks/failures/*.md
 #   3-5. parallel READ-ONLY gates: /test, project gates ($FL_GATES), security audit
-#   6. loop fixes through /build until green, then /code-simplify + re-verify
+#   6. loop fixes through /build until green, then /code-simplify + re-verify; a
+#      simplify that breaks a gate is reverted and the green tip ships
 #
 # State → <worktree>/tasks/STATUS.md. Runs each `claude -p` with
 # --dangerously-skip-permissions, so use it inside a container (see feature-loop-docker).
@@ -226,6 +227,12 @@ command -v timeout > /dev/null 2>&1 && FL_TIMEOUT=(timeout -k 30 "$FL_PHASE_TIME
 RUN_START_EPOCH="$(date +%s)"
 RUN_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 OUTCOME="unknown"
+# What became of the post-green /code-simplify pass, for summary.json: done | skipped |
+# reverted. Anything that never got that far (not green, interrupted) reports skipped.
+SIMPLIFY_RESULT="skipped"
+# New (previously untracked) files the engine itself committed, listed in STATUS.md so a
+# reviewer sees anything a phase left behind that went into the branch.
+ENGINE_NEW_FILES=""
 # Set by the INT/TERM traps so the EXIT trap can tell a user abort (Ctrl-C / kill) from
 # a normal finish and skip the billable retrospective call on an interrupt (ISSUE-58).
 INTERRUPTED=0
@@ -293,9 +300,11 @@ if [ "$ISOLATED" -eq 1 ]; then
   WT_LABEL="isolated clone, discarded on exit — the branch is exported as \`branch.bundle\`"
   SEE_STATUS="STATUS.md in the run archive"
   SEE_FAILURES="See failures/ and logs/ in the run archive."
+  SEE_SIMPLIFY="See simplify-failures/ in the run archive."
 else
   SEE_STATUS="tasks/STATUS.md"
   SEE_FAILURES="See tasks/failures/ and tasks/logs/."
+  SEE_SIMPLIFY="See tasks/simplify-failures/."
   GIT_COMMON_DIR="$(cd "$REPO_ROOT" && git rev-parse --git-common-dir)"
   case "$GIT_COMMON_DIR" in /*) : ;; *) GIT_COMMON_DIR="$REPO_ROOT/$GIT_COMMON_DIR" ;; esac
   WT_DIR="${FL_WT_DIR:-$REPO_ROOT/.worktrees/$TICKET}"
@@ -318,6 +327,8 @@ if [ "$ISOLATED" -eq 1 ] && [ ! -e tasks/logs ]; then
   ln -s "$RUN_DIR/logs" tasks/logs
 fi
 mkdir -p tasks/logs tasks/failures
+# A worktree reused from an earlier run may hold that run's simplify verdict; it is not this one's.
+rm -rf tasks/simplify-failures
 cp "$REPO_ROOT/$FL_PLAN_FILE" tasks/plan.md
 [ -f "$REPO_ROOT/tasks/todo.md" ] && cp "$REPO_ROOT/tasks/todo.md" tasks/todo.md || true
 [ -f "$REPO_ROOT/SPEC.md" ] && cp "$REPO_ROOT/SPEC.md" SPEC.md || true
@@ -517,11 +528,16 @@ _gate_panel() {
 }
 
 render_status() {
-  local open="none" f dry=""
+  local open="none" f dry="" new=""
   [ "$DRY_RUN" -eq 1 ] && dry=" (dry-run)"
   if ls tasks/failures/*.md > /dev/null 2>&1; then
     open=""
     for f in tasks/failures/*.md; do open="${open}$(basename "$f") "; done
+  fi
+  if [ -n "$ENGINE_NEW_FILES" ]; then
+    new="
+New files committed by the engine: ${ENGINE_NEW_FILES% }
+"
   fi
   cat > tasks/STATUS.md << EOF
 # ${TICKET} — feature-loop${dry}        iteration ${ITER} / ${FL_MAX_ITERS}
@@ -539,7 +555,7 @@ render_status() {
 | Code simplify      | ${ST_SIMP}  |
 
 Open failures: ${open}
-
+${new}
 _updated $(date '+%Y-%m-%d %H:%M:%S')_
 EOF
   # Isolated mode: the workspace is out of the host's sight, so keep a copy of the board
@@ -620,9 +636,9 @@ fl_export_bundle() {
     mv -f "$dir/branch.bundle.tmp" "$dir/branch.bundle"
 }
 
-# Isolated mode: save the edits the run left uncommitted (a phase that timed out, a
-# simplify pass that broke the gates) as <dir>/uncommitted.patch; they would otherwise be
-# lost with the clone. It applies on top of the exported branch. New files are included,
+# Isolated mode: save the edits the run left uncommitted (a phase that was cut off, a run
+# that never went green) as <dir>/uncommitted.patch; they would otherwise be lost with
+# the clone. It applies on top of the exported branch. New files are included,
 # except an untracked SPEC.md, which the engine itself copied in from the source.
 # Exit-time only: `add -N` touches the index, which must not happen under a running phase.
 fl_export_patch() {
@@ -651,6 +667,7 @@ archive_run() {
   # this copy is a no-op.)
   [ -d tasks/logs ] && cp -R tasks/logs "$arc_dir/" 2> /dev/null || true
   [ -d tasks/failures ] && cp -R tasks/failures "$arc_dir/" 2> /dev/null || true
+  [ -d tasks/simplify-failures ] && cp -R tasks/simplify-failures "$arc_dir/" 2> /dev/null || true
 
   if [ "$ISOLATED" -eq 1 ]; then
     fl_export_bundle "$arc_dir" || true
@@ -669,6 +686,7 @@ archive_run() {
   "branch":         "$BRANCH",
   "base_branch":    "$FL_BASE_BRANCH",
   "outcome":        "$outcome",
+  "simplify":       "$SIMPLIFY_RESULT",
   "dry_run":        $dry_json,
   "iterations":     $ITER,
   "max_iterations": $FL_MAX_ITERS,
@@ -687,6 +705,7 @@ EOF
     echo "- Branch:      \`$BRANCH\`"
     echo "- Base branch: \`$FL_BASE_BRANCH\`"
     echo "- Outcome:     **$outcome**$dry_label"
+    echo "- Simplify:    $SIMPLIFY_RESULT"
     echo "- Iterations:  $ITER / $FL_MAX_ITERS"
     echo "- Duration:    ${duration}s"
     echo "- Started:     $RUN_STARTED_AT"
@@ -769,22 +788,31 @@ _run_gate() {
 gate_test() { _run_gate test "$FL_TEST_PROMPT"; }
 gate_security() { _run_gate security "$FL_SECURITY_PROMPT"; }
 
-# Materialize the worktree (committed + tracked uncommitted changes) into a clean
-# checkout that carries git's recorded file modes. On macOS, Docker Desktop's bind
-# mount reports spurious +x bits that fail check-executables-have-shebangs; cloning
-# onto the container's own filesystem restores the modes git actually tracks.
-# core.fileMode=false keeps those bogus bits out of the diff we replay on top.
+# Materialize the worktree into a clean checkout that carries git's recorded file modes:
+# the commits, the uncommitted changes to tracked files, and the untracked files that are
+# not ignored, minus the SPEC.md the engine copies in — the same set fl_commit_worktree
+# stages, so a new file is gated before it can be committed (ISSUE-139). On macOS, Docker
+# Desktop's bind mount reports spurious +x bits that fail check-executables-have-shebangs;
+# cloning onto the container's own filesystem restores the modes git actually tracks.
+# core.fileMode=false keeps those bogus bits out of the diff we replay on top. Untracked
+# files are copied with tar, not staged: the three gates run at once, and `git add -N`
+# would race on index.lock (see fl_export_patch).
 fl_materialize() {
-  local dest="$1" patch
+  local dest="$1" patch list rc=0
   git clone -q --no-hardlinks "$PWD" "$dest" || return 1
   patch="$(mktemp)"
   if git -c core.fileMode=false diff HEAD --binary > "$patch" && [ -s "$patch" ]; then
-    git -C "$dest" apply --whitespace=nowarn "$patch" || {
-      rm -f "$patch"
-      return 1
-    }
+    git -C "$dest" apply --whitespace=nowarn "$patch" || rc=1
   fi
   rm -f "$patch"
+  [ "$rc" -eq 0 ] || return 1
+  list="$(mktemp)"
+  git ls-files -z --others --exclude-standard -- . ':(exclude)SPEC.md' > "$list" || rc=1
+  if [ "$rc" -eq 0 ] && [ -s "$list" ]; then
+    tar -cf - --null -T "$list" | tar -xf - -C "$dest" || rc=1
+  fi
+  rm -f "$list"
+  return "$rc"
 }
 
 # Run FL_GATES against a clean materialized checkout (correct modes), logging to $1.
@@ -867,27 +895,48 @@ run_gates() {
   render_status
 }
 
-# Commit the /code-simplify phase's tracked changes so the branch tip is shippable.
-# FL_SIMPLIFY_PROMPT tells the agent NOT to commit and the build agent is the only
-# other writer, so without this the green gate passes on tracked-but-uncommitted bytes
-# and pushing the tip silently drops the cleanup (ISSUE-41). Engine-side so the commit
-# is deterministic regardless of prompt overrides. Only tracked changes are staged —
-# exactly what the post-simplify gate materialized via `git diff HEAD`. No-op when
-# simplify changed nothing. A fallback identity is supplied only when none is configured.
-fl_commit_simplify() {
-  git diff --quiet HEAD -- && return 0
-  git add -u
+# fl_commit_worktree <message> — commit what the gates checked: changes to tracked files
+# plus untracked files that are not ignored, minus the SPEC.md the engine copies in (the
+# set fl_materialize gates). tasks/ is ignored through info/exclude, so it is never staged.
+# No-op when there is nothing to commit. New files are added to ENGINE_NEW_FILES, which
+# STATUS.md lists, so a reviewer sees anything a phase left behind that went into the
+# branch. Run only between phases: staging writes the index.
+fl_commit_worktree() {
+  local new
+  git add -A -- . ':(exclude)SPEC.md'
+  git diff --cached --quiet && return 0
+  # shellcheck disable=SC2016  # the backticks are Markdown, quoting each name for STATUS.md
+  new="$(git diff --cached --name-only --diff-filter=A | sed 's/.*/`&`/' | tr '\n' ' ')"
+  ENGINE_NEW_FILES="${ENGINE_NEW_FILES}${new}"
   # Fall back to a synthetic identity only when the repo has none configured
   # (e.g. CI / fresh clones). Passed as env vars, NOT a `git -c …` array:
   # expanding an empty array with "${arr[@]}" under `set -u` aborts on macOS's
   # stock Bash 3.2 — exactly the local-dev case this fix targets (ISSUE-41).
   if git config user.email > /dev/null 2>&1; then
-    git commit -q -m "refactor(${TICKET}): apply /code-simplify cleanup"
+    git commit -q -m "$1"
   else
     GIT_AUTHOR_NAME=feature-loop GIT_AUTHOR_EMAIL=feature-loop@localhost \
       GIT_COMMITTER_NAME=feature-loop GIT_COMMITTER_EMAIL=feature-loop@localhost \
-      git commit -q -m "refactor(${TICKET}): apply /code-simplify cleanup"
+      git commit -q -m "$1"
   fi
+}
+
+# Commit the /code-simplify phase's changes so the branch tip is shippable.
+# FL_SIMPLIFY_PROMPT tells the agent NOT to commit and the build agent is the only
+# other writer, so without this the green gate passes on uncommitted bytes and pushing
+# the tip silently drops the cleanup (ISSUE-41). Engine-side so the commit is
+# deterministic regardless of prompt overrides. New files are committed too: the
+# post-simplify gate saw them (ISSUE-139).
+fl_commit_simplify() {
+  fl_commit_worktree "refactor(${TICKET}): apply /code-simplify cleanup"
+}
+
+# Put the worktree back to GREEN_SHA: tracked files, commits simplify made on its own
+# despite its prompt, and the untracked files it created. No -x: ignored paths stay —
+# tasks/ holds this run's plan, logs and verdicts — and so does the engine's SPEC.md.
+fl_restore_green() {
+  git reset -q --hard "$GREEN_SHA"
+  git clean -fdq -e SPEC.md
 }
 
 GREEN=0
@@ -915,6 +964,17 @@ if [ "$GREEN" -ne 1 ]; then
   exit 1
 fi
 
+# ---- after green: /code-simplify, best-effort polish (ISSUE-139) ----
+# The green gate checked HEAD plus whatever the build left uncommitted, so commit that
+# first. GREEN_SHA then holds what passed, and both ways out of a failed simplify (a
+# timeout, a broken gate) return to it without losing any of the build's work.
+fl_commit_worktree "chore(${TICKET}): commit build changes left uncommitted"
+GREEN_SHA="$(git rev-parse HEAD)"
+# Isolated mode: as after each build, let that commit survive the container being killed.
+if [ "$ISOLATED" -eq 1 ]; then
+  fl_export_bundle "$RUN_DIR" || true
+fi
+
 ST_SIMP="running (since $(date '+%H:%M:%S'))"
 render_status
 simplify_rc=0
@@ -922,8 +982,8 @@ spin "Code simplify" "tasks/logs/simplify.log" -- fl_claude "$FL_SIMPLIFY_PROMPT
 
 if fl_timed_out "$simplify_rc"; then
   # Simplify is optional post-green polish; a timeout must not sink an already-green
-  # tip. Drop its partial, uncommitted edits and ship the green commit (ISSUE-48).
-  git checkout -- . 2> /dev/null || true
+  # tip. Drop whatever it left, new files included, and ship the green commit (ISSUE-48).
+  fl_restore_green
   ST_SIMP="skipped (timed out after ${FL_PHASE_TIMEOUT}s)"
   warn "code-simplify timed out after ${FL_PHASE_TIMEOUT}s; shipping the green tip without it."
 else
@@ -932,8 +992,9 @@ else
   # finding that FL_GATES alone never sees (test + security run through `claude -p`), so a
   # project-gate-only re-check shipped a regressed tip as green (ISSUE-59). run_gates is
   # the loop's own green signal (it writes tasks/failures/*.md), so re-running it here
-  # holds simplify to the same bar as the build. failures/ is empty at the green break
-  # (run_build clears it each iteration); clear it again to be explicit about a fresh verdict.
+  # holds simplify — new files included — to the same bar as the build; failing that bar
+  # gets it reverted (below). failures/ is empty at the green break (run_build clears it
+  # each iteration); clear it again to be explicit about a fresh verdict.
   # "parent" mode runs the project gate in this shell so a mid-run abort during the
   # in-place FL_GATES fallback still fails the run instead of shipping masked-green: the
   # loop body backgrounds every gate, so this post-green re-check is the only place an
@@ -941,14 +1002,22 @@ else
   rm -f tasks/failures/*.md
   run_gates parent
   if ls tasks/failures/*.md > /dev/null 2>&1; then
-    ST_SIMP="broke gates -> tasks/failures/"
-    render_status
-    warn "code-simplify broke the gates. ${SEE_FAILURES}"
-    OUTCOME="broke-simplify"
-    exit 1
+    # Simplify is best-effort polish, so a simplify that breaks a gate neither ships nor
+    # fails the run (ISSUE-139): put the tree back to the green commit and finish green.
+    # The re-check's verdict moves to tasks/simplify-failures/ for the archive; failures/
+    # is left empty, as on any green exit. The gate rows go back to the green commit's.
+    mkdir -p tasks/simplify-failures
+    mv -f tasks/failures/*.md tasks/simplify-failures/
+    fl_restore_green
+    SIMPLIFY_RESULT="reverted"
+    ST_SIMP="reverted (broke gates) -> tasks/simplify-failures/"
+    ST_TEST="pass" ST_PIPE="pass" ST_SEC="pass"
+    warn "code-simplify broke the gates; reverted to the green commit ${GREEN_SHA:0:12}. ${SEE_SIMPLIFY}"
+  else
+    fl_commit_simplify
+    SIMPLIFY_RESULT="done"
+    ST_SIMP="done"
   fi
-  fl_commit_simplify
-  ST_SIMP="done"
 fi
 render_status
 # Final summary in a green header (the one place a non-blue header is used).

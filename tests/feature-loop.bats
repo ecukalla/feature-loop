@@ -11,6 +11,11 @@ setup() {
   LINT="$REPO_ROOT/scripts/lint-plugin-manifests.sh"
 }
 
+teardown() {
+  # Only the tests that use _simplify_run set this; the others clean up after themselves.
+  if [ -n "${SIMP_TMP:-}" ]; then rm -rf "$SIMP_TMP"; fi
+}
+
 # Stub `docker` in PATH dir $1 to append its args (one per line) to $2/docker.log,
 # so tests can assert which `-e VAR` flags the runner forwarded.
 _stub_docker_logging_args() {
@@ -797,110 +802,152 @@ EOF
   [ "$committed" -eq 1 ]
 }
 
-# --- regression: post-simplify re-verification re-runs ALL gates (ISSUE-59) -----------
+# --- post-green /code-simplify is best-effort polish (ISSUE-59, ISSUE-139) -------------
 #
-# Once the loop is green, /code-simplify runs and the engine re-verifies before shipping.
-# That re-check used to run ONLY the project gate (FL_GATES), so a simplify edit that
-# broke /test or the security audit — both of which run through `claude -p`, not FL_GATES
-# — sailed through and shipped as "green". The post-simplify re-check must run the FULL
-# gate suite (test · project · security), exactly like the loop body.
+# Once the loop is green, /code-simplify runs and the engine re-verifies with the FULL gate
+# suite — test · project · security — before shipping (ISSUE-59: a project-gate-only
+# re-check shipped a simplify that broke /test or the security audit). A simplify that
+# breaks any gate is reverted: the tree goes back to the green commit, the failure files
+# move to tasks/simplify-failures/, and the run still ships green (ISSUE-139). New files
+# are gated and committed like edits to tracked ones.
 #
-# Each test stubs claude to drop a `.simplified` marker on the simplify prompt, then to
-# fail one specific gate ONLY once that marker exists. So the loop's pre-simplify gates
-# all pass (no marker yet) and the break surfaces solely in the post-simplify re-check —
-# pinning the regression to that re-check rather than the loop. FL_GATES=true keeps the
-# project gate green throughout, proving the failing gate is one FL_GATES never sees.
-
-@test "a code-simplify that breaks the test gate fails the run instead of shipping green (ISSUE-59)" {
+# _simplify_run <FL_GATES> runs the engine against a fresh repo and leaves $tmp, $wt (the
+# worktree), $state (the stub's state dir, outside the worktree), $arc (the run's archive
+# dir) and $rc. The claude stub answers each phase by its prompt:
+#   BUILD              eval "$STUB_BUILD"
+#   SIMPLIFY           write the pre-simplify HEAD to $state/pre-simplify, touch
+#                      $state/simplified, then eval "$STUB_SIMPLIFY"
+#   TESTGATE/SECGATE   write the gate's failure file, but only once simplify has run and
+#                      STUB_BREAK names that gate
+# So the loop's own gates pass, and a break can only come from the post-simplify re-check.
+# FL_GATES sees $STATE too, so a project gate can tell the two checks apart. With
+# FIX_SPEC=1 the source repo also has an untracked SPEC.md, which the engine copies in.
+_simplify_run() {
   tmp="$(mktemp -d)"
-  stub="$tmp/claude"
-  cat > "$stub" << 'EOF'
+  SIMP_TMP="$tmp" # removed by teardown
+  state="$tmp/state"
+  wt="$tmp/wt"
+  mkdir "$state"
+  cat > "$tmp/claude" << 'EOF'
 #!/usr/bin/env bash
-prompt="${*: -1}"
-case "$prompt" in
-  SIMPLIFY) : > "$PWD/.simplified" ;;                                      # simplify ran
-  TESTGATE) [ -e "$PWD/.simplified" ] && echo broke > "$PWD/tasks/failures/test.md" ;;
+case "${*: -1}" in
+  BUILD) eval "${STUB_BUILD:-}" ;;
+  SIMPLIFY)
+    git rev-parse HEAD > "$STATE/pre-simplify"
+    : > "$STATE/simplified"
+    eval "${STUB_SIMPLIFY:-}"
+    ;;
+  TESTGATE)
+    if [ -e "$STATE/simplified" ] && [ "${STUB_BREAK:-}" = test ]; then echo broke > tasks/failures/test.md; fi
+    ;;
+  SECGATE)
+    if [ -e "$STATE/simplified" ] && [ "${STUB_BREAK:-}" = security ]; then echo broke > tasks/failures/security.md; fi
+    ;;
 esac
 exit 0
 EOF
-  chmod +x "$stub"
+  chmod +x "$tmp/claude"
 
-  wt="$tmp/wt"
   rc=0
-  # `|| rc=$?` is load-bearing: this run is meant to exit non-zero (broke-simplify), and
-  # bats aborts a test the instant a bare command returns non-zero — so capture, don't bare.
+  # `|| rc=$?`: bats aborts a test the instant a bare command returns non-zero.
   (
     cd "$tmp" || exit 1
     git init --bare -q upstream.git
     git init -q -b main work
     cd work || exit 1
-    echo 'FL_GATES=true' > .featureloop
-    mkdir tasks
-    echo 'todo' > tasks/plan.md
-    echo x > README.md
-    git add -A
+    printf 'FL_GATES=%q\n' "$1" > .featureloop
+    printf 'original\n' > tracked.txt
+    git add .featureloop tracked.txt
     git -c user.email=t@t -c user.name=t commit -qm init
     git remote add origin ../upstream.git
     git push -q origin main
-    FL_CLAUDE="$stub" FL_MAX_ITERS=1 FL_ARCHIVE_DIR="$tmp/arc" \
+    mkdir tasks
+    echo todo > tasks/plan.md # untracked, as /plan leaves it
+    if [ -n "${FIX_SPEC:-}" ]; then echo spec > SPEC.md; fi
+    STATE="$state" FL_CLAUDE="$tmp/claude" FL_MAX_ITERS=1 FL_ARCHIVE_DIR="$tmp/arc" \
       FL_BASE_BRANCH=main FL_RETROSPECTIVE=0 FL_WT_DIR="$wt" \
       FL_BUILD_PROMPT=BUILD FL_TEST_PROMPT=TESTGATE \
       FL_SECURITY_PROMPT=SECGATE FL_SIMPLIFY_PROMPT=SIMPLIFY \
       "$FL" TKT slug
-  ) > /dev/null 2>&1 || rc=$?
-
-  broke=0
-  grep -q '"outcome": *"broke-simplify"' "$tmp/arc/runs"/TKT-*/summary.json 2> /dev/null && broke=1
-
-  rm -rf "$tmp"
-  [ "$rc" -ne 0 ]
-  [ "$broke" -eq 1 ]
+  ) > "$tmp/out.txt" 2>&1 || rc=$?
+  for arc in "$tmp/arc/runs"/TKT-*; do :; done
+  # Shown only when the test fails.
+  cat "$tmp/out.txt"
+  head -n 20 "$arc"/failures/*.md "$arc"/simplify-failures/*.md 2> /dev/null || true
 }
 
-@test "a code-simplify that breaks the security gate fails the run instead of shipping green (ISSUE-59)" {
-  tmp="$(mktemp -d)"
-  stub="$tmp/claude"
-  cat > "$stub" << 'EOF'
-#!/usr/bin/env bash
-prompt="${*: -1}"
-case "$prompt" in
-  SIMPLIFY) : > "$PWD/.simplified" ;;                                          # simplify ran
-  SECGATE)  [ -e "$PWD/.simplified" ] && echo broke > "$PWD/tasks/failures/security.md" ;;
-esac
-exit 0
-EOF
-  chmod +x "$stub"
+# What every reverted simplify must leave: a green run whose tip is the commit simplify
+# started from, a clean worktree, and the re-check's verdict kept for the archive.
+_assert_reverted() { # <failure file the re-check wrote>
+  [ "$rc" -eq 0 ]
+  grep -q '"outcome": *"green"' "$arc/summary.json"
+  grep -q '"simplify": *"reverted"' "$arc/summary.json"
+  [ "$(git -C "$wt" rev-parse HEAD)" = "$(cat "$state/pre-simplify")" ]
+  [ -z "$(git -C "$wt" status --porcelain)" ]
+  grep -q 'reverted (broke gates)' "$arc/STATUS.md"
+  [ -f "$arc/simplify-failures/$1" ]
+  # A green run leaves no open failures.
+  [ -z "$(ls -A "$arc/failures" 2> /dev/null)" ]
+  # Ignored paths survive the restore: the plan the engine copied in is still there.
+  [ -f "$wt/tasks/plan.md" ]
+}
 
-  wt="$tmp/wt"
-  rc=0
-  # `|| rc=$?` is load-bearing: this run is meant to exit non-zero (broke-simplify), and
-  # bats aborts a test the instant a bare command returns non-zero — so capture, don't bare.
-  (
-    cd "$tmp" || exit 1
-    git init --bare -q upstream.git
-    git init -q -b main work
-    cd work || exit 1
-    echo 'FL_GATES=true' > .featureloop
-    mkdir tasks
-    echo 'todo' > tasks/plan.md
-    echo x > README.md
-    git add -A
-    git -c user.email=t@t -c user.name=t commit -qm init
-    git remote add origin ../upstream.git
-    git push -q origin main
-    FL_CLAUDE="$stub" FL_MAX_ITERS=1 FL_ARCHIVE_DIR="$tmp/arc" \
-      FL_BASE_BRANCH=main FL_RETROSPECTIVE=0 FL_WT_DIR="$wt" \
-      FL_BUILD_PROMPT=BUILD FL_TEST_PROMPT=TESTGATE \
-      FL_SECURITY_PROMPT=SECGATE FL_SIMPLIFY_PROMPT=SIMPLIFY \
-      "$FL" TKT slug
-  ) > /dev/null 2>&1 || rc=$?
+@test "a code-simplify that breaks the test gate is reverted and the run ships green (ISSUE-59, ISSUE-139)" {
+  # FL_GATES=true: the failing gate is one FL_GATES never sees, so only a re-check that
+  # runs /test catches it.
+  STUB_BREAK=test STUB_SIMPLIFY='echo simplified >> tracked.txt; echo new > new.txt' \
+    _simplify_run true
+  _assert_reverted test.md
+}
 
-  broke=0
-  grep -q '"outcome": *"broke-simplify"' "$tmp/arc/runs"/TKT-*/summary.json 2> /dev/null && broke=1
+@test "a code-simplify that breaks the security gate is reverted and the run ships green (ISSUE-59, ISSUE-139)" {
+  # This simplify also commits its own edit, against its prompt: the revert goes back to
+  # the recorded green commit, not to whatever HEAD is by then.
+  STUB_BREAK=security STUB_SIMPLIFY='echo simplified >> tracked.txt; git add tracked.txt; git -c user.email=s@s -c user.name=s commit -qm "simplify commits"; echo new > new.txt' \
+    _simplify_run true
+  _assert_reverted security.md
+}
 
-  rm -rf "$tmp"
-  [ "$rc" -ne 0 ]
-  [ "$broke" -eq 1 ]
+@test "a code-simplify that breaks the project gate is reverted and the run ships green (ISSUE-139)" {
+  STUB_SIMPLIFY='echo broken >> tracked.txt' _simplify_run '! grep -q broken tracked.txt'
+  _assert_reverted pipeline.md
+}
+
+@test "code-simplify's new files are gated and committed; tasks/ and SPEC.md never are (ISSUE-139)" {
+  # The gate lists its tree (so a red run shows what it saw), then requires both the
+  # tracked edit and the new file once simplify has run.
+  FIX_SPEC=1 STUB_SIMPLIFY='echo simplified >> tracked.txt; echo new > new.txt; echo notes > tasks/scratch.md' \
+    _simplify_run '[ ! -e "$STATE/simplified" ] || { ls; grep -q simplified tracked.txt && [ -f new.txt ]; }'
+  [ "$rc" -eq 0 ]
+  grep -q '"simplify": *"done"' "$arc/summary.json"
+  [ "$(git -C "$wt" show HEAD:new.txt)" = "new" ]
+  git -C "$wt" show HEAD:tracked.txt | grep -q simplified
+  # Only the engine's copy of the spec is left over, and it was never committed.
+  [ "$(git -C "$wt" status --porcelain)" = "?? SPEC.md" ]
+  [ -z "$(git -C "$wt" log --format= --name-only origin/main..HEAD -- tasks SPEC.md)" ]
+  # STATUS.md names the new file the engine committed.
+  grep -q 'new.txt' "$arc/STATUS.md"
+}
+
+@test "a new file from code-simplify that the project gate rejects is reverted (ISSUE-139)" {
+  STUB_SIMPLIFY='echo junk > junk.txt' _simplify_run 'test ! -e junk.txt'
+  [ ! -e "$wt/junk.txt" ]
+  _assert_reverted pipeline.md
+}
+
+@test "a reverted code-simplify keeps the build's uncommitted edits on the tip (ISSUE-139)" {
+  # The green gate checks HEAD plus the uncommitted changes, so what the build left
+  # uncommitted is part of what passed. The engine commits it before simplify runs, and
+  # a revert must not throw it away. (The gate requires only the tracked edit, so this
+  # test does not depend on the gate seeing new files; the new file is committed anyway.)
+  STUB_BUILD='echo built >> tracked.txt; echo helper > helper.txt' STUB_BREAK=test \
+    STUB_SIMPLIFY='echo simplified >> tracked.txt' \
+    _simplify_run 'grep -q built tracked.txt'
+  git -C "$wt" show HEAD:tracked.txt | grep -q built
+  [ "$(git -C "$wt" show HEAD:helper.txt)" = "helper" ]
+  [ "$(git -C "$wt" log -1 --format=%s)" = "chore(TKT): commit build changes left uncommitted" ]
+  grep -q 'helper.txt' "$arc/STATUS.md"
+  _assert_reverted test.md
 }
 
 # --- regression: a mid-run abort must not exit 0 (masked-green crash, ISSUE-45) -------
@@ -1068,7 +1115,8 @@ EOF
   # Simplify is optional post-green polish; a timeout there must not sink an
   # already-green tip. The stub sleeps ONLY on the simplify prompt (outlasting
   # FL_PHASE_TIMEOUT=1); the build + gates are instant and green. The run must end
-  # green with a clean worktree (any partial simplify edit discarded).
+  # green with a clean worktree: the new file simplify created before it hung is gone,
+  # and the edit the build left uncommitted (which the gate requires) is on the tip.
   command -v timeout > /dev/null 2>&1 || skip "timeout (GNU coreutils) not available"
   tmp="$(mktemp -d)"
   stub="$tmp/claude"
@@ -1076,19 +1124,24 @@ EOF
 #!/usr/bin/env bash
 prompt="${*: -1}"
 case "$prompt" in
-  *code-simplification*) sleep 10 ;; # simplify — outlasts FL_PHASE_TIMEOUT
+  *incremental-implementation*) echo built >> README.md ;; # the build, left uncommitted
+  *code-simplification*)                                   # simplify — outlasts FL_PHASE_TIMEOUT
+    echo junk > junk.txt
+    sleep 10
+    ;;
 esac
 exit 0
 EOF
   chmod +x "$stub"
 
   wt="$tmp/wt"
+  rc=0
   (
     cd "$tmp" || exit 1
     git init --bare -q upstream.git
     git init -q -b main work
     cd work || exit 1
-    echo 'FL_GATES=true' > .featureloop
+    echo "FL_GATES='grep -q built README.md'" > .featureloop
     mkdir tasks
     echo 'todo' > tasks/plan.md
     echo x > README.md
@@ -1099,17 +1152,25 @@ EOF
     FL_CLAUDE="$stub" FL_MAX_ITERS=1 FL_PHASE_TIMEOUT=1 \
       FL_ARCHIVE_DIR="$tmp/arc" FL_BASE_BRANCH=main FL_RETROSPECTIVE=0 FL_WT_DIR="$wt" \
       "$FL" TKT slug
-  ) > /dev/null 2>&1
-  rc=$?
+  ) > /dev/null 2>&1 || rc=$?
 
   green=0
   grep -q '"outcome": *"green"' "$tmp/arc/runs"/TKT-*/summary.json 2> /dev/null && green=1
+  skipped=0
+  grep -q '"simplify": *"skipped"' "$tmp/arc/runs"/TKT-*/summary.json 2> /dev/null && skipped=1
   clean=0
-  [ -z "$(git -C "$wt" status --porcelain --untracked-files=no)" ] && clean=1
+  [ -z "$(git -C "$wt" status --porcelain)" ] && clean=1
+  no_junk=0
+  [ ! -e "$wt/junk.txt" ] && no_junk=1
+  built=0
+  git -C "$wt" show HEAD:README.md 2> /dev/null | grep -q built && built=1
 
   rm -rf "$tmp"
+  [ "$no_junk" -eq 1 ]
+  [ "$built" -eq 1 ]
   [ "$rc" -eq 0 ]
   [ "$green" -eq 1 ]
+  [ "$skipped" -eq 1 ]
   [ "$clean" -eq 1 ]
 }
 

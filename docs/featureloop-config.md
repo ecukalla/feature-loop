@@ -71,14 +71,20 @@ $HOME/.feature-loop/
 ├── INDEX.md                          # one row per run; quick "show me all my runs"
 └── runs/
     └── <TICKET>-<UTC-timestamp>/
-        ├── summary.json              # machine-readable: outcome, duration, iters
+        ├── summary.json              # machine-readable: outcome, simplify, duration, iters
         ├── summary.md                # human-readable one-pager
         ├── STATUS.md                 # final state board (copied from the worktree)
         ├── retrospective.md          # what worked, what was fixed, what to improve
         ├── diff.stat                 # `git diff --stat origin/<base>..HEAD`
         ├── logs/                     # every build/test/gates/security/simplify log
-        └── failures/                 # any failure markdown still present at exit
+        ├── failures/                 # any failure markdown still present at exit
+        └── simplify-failures/        # the gate failures that got /code-simplify reverted
 ```
+
+`summary.json` records the run's `outcome` — `green`, `not-green`, or `unknown` for a run
+that stopped before it finished (a crash, an interrupt) — and what became of the
+post-green simplify pass: `"simplify"` is `done`, `reverted` or `skipped` (it timed out,
+or the run never went green). See [After green](#after-green-code-simplify).
 
 The retrospective is one extra Claude call at the end; set `FL_RETROSPECTIVE=0`
 to skip it.
@@ -141,6 +147,26 @@ RUN AGENT_SKILLS_SHA=<sha> bash /tmp/b
 
 Publish it wherever you like (e.g. Docker Hub, public, so no login is needed). It's an
 optimization — not required.
+
+## After green: `/code-simplify`
+
+Once all three gates pass, the engine commits whatever the build left uncommitted
+(`chore(<TICKET>): commit build changes left uncommitted`) and records that commit as the
+green tip. Then `/code-simplify` runs once, as best-effort polish, and the engine re-runs
+all three gates on the result:
+
+- **They pass:** the engine commits the cleanup
+  (`refactor(<TICKET>): apply /code-simplify cleanup`).
+- **A gate fails:** the engine puts the worktree back to the green tip. Simplify's edits,
+  the files it created and any commit it made are dropped; ignored paths such as `tasks/`
+  are left alone. The failure files move to `tasks/simplify-failures/`, and the run still
+  ends **green**.
+- **It times out** (`FL_PHASE_TIMEOUT`): the same restore, and the run ends green.
+
+Both commits take what the gates checked: changes to tracked files plus new files that
+are not ignored. `tasks/` and the `SPEC.md` the engine copies in are never committed, and
+`STATUS.md` lists every new file the engine did commit. `FL_GATES` runs against a clean
+copy of the worktree that includes those new files, in the loop as well as after simplify.
 
 ## How the gates are used
 
