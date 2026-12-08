@@ -27,7 +27,7 @@ feature-loop PROJ-123 add-rollup-metric
  │      • $FL_GATES (your CI)    → tasks/failures/pipeline.md  (if red)
  │      • security audit         → tasks/failures/security.md  (if any)
  │      any failures? ─► back to /build  (≤ FL_MAX_ITERS)
- ├ 6. /code-simplify → re-verify gates
+ ├ 6. /code-simplify → re-verify gates  (breaks one? reverted; green tip ships)
  └ live state in <worktree>/tasks/STATUS.md
 ```
 
