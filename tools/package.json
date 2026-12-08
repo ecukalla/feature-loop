@@ -4,6 +4,6 @@
   "private": true,
   "description": "The one pin for the Claude CLI: feature-loop-docker installs this version in the run container, and the validate-plugin CI job installs it from the lockfile. Dependabot bumps it.",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.332"
+    "@anthropic-ai/claude-code": "2.1.337"
   }
 }
