@@ -37,6 +37,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The loop's gates now see untracked files. The project gate runs against a copy of the
+  worktree that includes new files that are not ignored, not only changes to tracked
+  files; `tasks/` and the engine's `SPEC.md` are still left out. A new file the build
+  created but did not commit can therefore make `FL_GATES` pass or fail where it was
+  invisible before. (#139)
 - `feature-loop-docker` runs differently around the container now that the repo is
   mounted read-only (see Security) — **behaviour you may notice** (#133):
   - The worktree at `FL_WT_DIR` and the branch appear on the host **when the run ends**,
@@ -76,6 +81,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- New files created by `/code-simplify` were dropped: the post-simplify gate and commit
+  took only changes to tracked files. They are now gated and committed, and `STATUS.md`
+  lists every new file the engine commits. (#139, supersedes #98)
 - `docs/billing-and-auth.md`, the README billing callout and the runner's `--help` text
   stated the paused 2026-06-15 billing change as fact. They now describe current
   behaviour — `--auth oauth` runs draw from the plan's usage limits — carry a

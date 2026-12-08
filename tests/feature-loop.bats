@@ -11,6 +11,11 @@ setup() {
   LINT="$REPO_ROOT/scripts/lint-plugin-manifests.sh"
 }
 
+teardown() {
+  # Only the tests that use _simplify_run set this; the others clean up after themselves.
+  if [ -n "${SIMP_TMP:-}" ]; then rm -rf "$SIMP_TMP"; fi
+}
+
 # Stub `docker` in PATH dir $1 to append its args (one per line) to $2/docker.log,
 # so tests can assert which `-e VAR` flags the runner forwarded.
 _stub_docker_logging_args() {
@@ -901,6 +906,92 @@ EOF
   rm -rf "$tmp"
   [ "$rc" -ne 0 ]
   [ "$broke" -eq 1 ]
+}
+
+# --- post-green /code-simplify: new files are gated and committed (ISSUE-139) ----------
+#
+# /code-simplify can create files as well as edit them. The post-simplify gate must see the
+# new files, and the engine's commit must include them — but never ignored paths such as
+# tasks/, nor the SPEC.md the engine copies in.
+#
+# _simplify_run <FL_GATES> runs the engine against a fresh repo and leaves $tmp, $wt (the
+# worktree), $state (the stub's state dir, outside the worktree), $arc (the run's archive
+# dir) and $rc. The claude stub answers each phase by its prompt:
+#   BUILD              eval "$STUB_BUILD"
+#   SIMPLIFY           write the pre-simplify HEAD to $state/pre-simplify, touch
+#                      $state/simplified, then eval "$STUB_SIMPLIFY"
+#   TESTGATE/SECGATE   write the gate's failure file, but only once simplify has run and
+#                      STUB_BREAK names that gate
+# So the loop's own gates pass, and a break can only come from the post-simplify re-check.
+# FL_GATES sees $STATE too, so a project gate can tell the two checks apart. With
+# FIX_SPEC=1 the source repo also has an untracked SPEC.md, which the engine copies in.
+_simplify_run() {
+  tmp="$(mktemp -d)"
+  SIMP_TMP="$tmp" # removed by teardown
+  state="$tmp/state"
+  wt="$tmp/wt"
+  mkdir "$state"
+  cat > "$tmp/claude" << 'EOF'
+#!/usr/bin/env bash
+case "${*: -1}" in
+  BUILD) eval "${STUB_BUILD:-}" ;;
+  SIMPLIFY)
+    git rev-parse HEAD > "$STATE/pre-simplify"
+    : > "$STATE/simplified"
+    eval "${STUB_SIMPLIFY:-}"
+    ;;
+  TESTGATE)
+    if [ -e "$STATE/simplified" ] && [ "${STUB_BREAK:-}" = test ]; then echo broke > tasks/failures/test.md; fi
+    ;;
+  SECGATE)
+    if [ -e "$STATE/simplified" ] && [ "${STUB_BREAK:-}" = security ]; then echo broke > tasks/failures/security.md; fi
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$tmp/claude"
+
+  rc=0
+  # `|| rc=$?`: bats aborts a test the instant a bare command returns non-zero.
+  (
+    cd "$tmp" || exit 1
+    git init --bare -q upstream.git
+    git init -q -b main work
+    cd work || exit 1
+    printf 'FL_GATES=%q\n' "$1" > .featureloop
+    printf 'original\n' > tracked.txt
+    git add .featureloop tracked.txt
+    git -c user.email=t@t -c user.name=t commit -qm init
+    git remote add origin ../upstream.git
+    git push -q origin main
+    mkdir tasks
+    echo todo > tasks/plan.md # untracked, as /plan leaves it
+    if [ -n "${FIX_SPEC:-}" ]; then echo spec > SPEC.md; fi
+    STATE="$state" FL_CLAUDE="$tmp/claude" FL_MAX_ITERS=1 FL_ARCHIVE_DIR="$tmp/arc" \
+      FL_BASE_BRANCH=main FL_RETROSPECTIVE=0 FL_WT_DIR="$wt" \
+      FL_BUILD_PROMPT=BUILD FL_TEST_PROMPT=TESTGATE \
+      FL_SECURITY_PROMPT=SECGATE FL_SIMPLIFY_PROMPT=SIMPLIFY \
+      "$FL" TKT slug
+  ) > "$tmp/out.txt" 2>&1 || rc=$?
+  for arc in "$tmp/arc/runs"/TKT-*; do :; done
+  # Shown only when the test fails.
+  cat "$tmp/out.txt"
+  head -n 20 "$arc"/failures/*.md "$arc"/simplify-failures/*.md 2> /dev/null || true
+}
+
+@test "code-simplify's new files are gated and committed; tasks/ and SPEC.md never are (ISSUE-139)" {
+  # The gate lists its tree (so a red run shows what it saw), then requires both the
+  # tracked edit and the new file once simplify has run.
+  FIX_SPEC=1 STUB_SIMPLIFY='echo simplified >> tracked.txt; echo new > new.txt; echo notes > tasks/scratch.md' \
+    _simplify_run '[ ! -e "$STATE/simplified" ] || { ls; grep -q simplified tracked.txt && [ -f new.txt ]; }'
+  [ "$rc" -eq 0 ]
+  [ "$(git -C "$wt" show HEAD:new.txt)" = "new" ]
+  git -C "$wt" show HEAD:tracked.txt | grep -q simplified
+  # Only the engine's copy of the spec is left over, and it was never committed.
+  [ "$(git -C "$wt" status --porcelain)" = "?? SPEC.md" ]
+  [ -z "$(git -C "$wt" log --format= --name-only origin/main..HEAD -- tasks SPEC.md)" ]
+  # STATUS.md names the new file the engine committed.
+  grep -q 'new.txt' "$arc/STATUS.md"
 }
 
 # --- regression: a mid-run abort must not exit 0 (masked-green crash, ISSUE-45) -------
