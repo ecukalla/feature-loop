@@ -101,6 +101,11 @@ feature-loop-docker --image REF …   # per-run flag
 The overlay is cached per base, so injection is a one-time cost. There is **no
 dependency on any image I publish.**
 
+The overlay installs the Claude CLI at the exact version pinned in `tools/package.json`,
+the same pin CI uses; moving the pin rebuilds the overlay on the next run. To try another
+version for a run, set `CLAUDE_CODE_VERSION` (an npm version or dist-tag) in the
+environment or in `.featureloop`. A base that already ships `claude` keeps its own.
+
 ### Contract for your base/Dockerfile
 
 - **Debian/Ubuntu-family** (apt). The overlay's bootstrap uses apt + Node to add Claude.

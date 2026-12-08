@@ -19,6 +19,7 @@ result back as a git bundle, which `feature-loop-docker` imports on the host —
 worktree of your repo with your full write access.
 
 - No secrets are baked into images; `ANTHROPIC_API_KEY` is passed at runtime only.
+- The Claude CLI is installed at the exact version pinned in `tools/package.json`.
 - The agent-skills plugin is installed from a pinned commit (`AGENT_SKILLS_REF`).
 - `gitleaks` runs in pre-commit and CI to catch committed secrets.
 - The overlay creates a non-root user; Claude refuses skip-permissions as root.
@@ -35,14 +36,20 @@ worktree of your repo with your full write access.
   runs its `RUN` lines as **root** inside the build container. `TICKET`, `SLUG`, and
   image refs are validated to block shell- and Dockerfile-injection, but a malicious
   base image is still a base image.
-- **The agent-skills plugin** at the pinned `AGENT_SKILLS_REF` commit. Bumping that
-  arg is a deliberate decision; consider reviewing the diff first.
-- **The Claude CLI** at the version installed by `npm install -g @anthropic-ai/claude-code`
-  inside the overlay. In **CI**, the CLI is instead pinned via a tracked lockfile:
-  the `validate-plugin` job installs from `tools/package.json` (`npm --prefix tools ci`)
-  rather than pulling `latest` on every run, so a compromised release can't execute
-  against PR builds unnoticed. `tools/package.json` is the source of truth for that pin
-  and dependabot bumps it weekly.
+- **The agent-skills plugin** at the pinned `AGENT_SKILLS_REF` commit in
+  `docker/overlay-bootstrap.sh`. Bumping it is a deliberate decision: review the upstream
+  diff first, including whether the plugin registers hooks — code that runs on its own
+  at session start or around tool calls. At the current pin it registers none.
+- **The Claude CLI** at the version pinned in `tools/package.json`, the one pin for both
+  places it runs. `feature-loop-docker` reads it and the overlay installs exactly that
+  version from npm; CI's `validate-plugin` job installs it from the tracked lockfile
+  (`npm --prefix tools ci`). Neither pulls `latest`, so a new release — compromised or
+  just broken, as one was for headless runs (#27) — reaches neither a run nor a PR build
+  until the pin moves. Dependabot proposes a bump weekly, and the `e2e-docker` CI job
+  builds the overlay with it. The overlay resolves the CLI's own dependencies at install
+  time; only CI installs from the lockfile. Setting `CLAUDE_CODE_VERSION` overrides the
+  pin: you then trust whatever that version or dist-tag resolves to. A base image that
+  already ships `claude` keeps its own.
 
 ### What the loop will do to your repo
 
