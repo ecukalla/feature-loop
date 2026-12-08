@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-08
+
 ### Security
 
 - **`feature-loop-docker` no longer gives the container a writable view of your repo.**
@@ -457,7 +459,8 @@ Initial release.
 - `.editorconfig`, `.gitattributes`, `.shellcheckrc`, `.markdownlint.yaml`.
 - GitHub issue forms, PR template, `CODEOWNERS`.
 
-[Unreleased]: https://github.com/ecukalla/feature-loop/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/ecukalla/feature-loop/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/ecukalla/feature-loop/releases/tag/v0.6.0
 [0.5.4]: https://github.com/ecukalla/feature-loop/releases/tag/v0.5.4
 [0.5.3]: https://github.com/ecukalla/feature-loop/releases/tag/v0.5.3
 [0.5.2]: https://github.com/ecukalla/feature-loop/releases/tag/v0.5.2
