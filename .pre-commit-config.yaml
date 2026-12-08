@@ -52,3 +52,12 @@ repos:
         language: system
         pass_filenames: false
         files: ^\.claude-plugin/.*\.json$
+      # Docs drift: a path a doc names must exist, no `path:<line>` citations, and the
+      # FL_* table must match what the bin/ scripts read. always_run, because deleting
+      # or renaming a file can break a doc that the commit itself does not touch.
+      - id: lint-docs
+        name: lint docs (paths, line refs, FL_* config table)
+        entry: scripts/lint-docs.sh
+        language: system
+        pass_filenames: false
+        always_run: true

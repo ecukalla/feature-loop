@@ -6,6 +6,90 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **`feature-loop-docker` no longer gives the container a writable view of your repo.**
+  The repo was bind-mounted read-write while every phase ran with
+  `--dangerously-skip-permissions`, so a run could leave something behind that the host
+  executes later — `.featureloop` (sourced by the runner), a git hook, a line of git
+  config. The repo is now mounted **read-only**; the engine works in a private clone
+  inside the container and hands the feature branch back as a git bundle, which the
+  runner fetches on the host. The `safe.directory "*"` wrapper is gone: git is told the
+  mounted repo is safe for the engine's own fetches only. (#133, #74)
+
+### Added
+
+- Isolated mode in the engine: with `FL_SRC_DIR` set it treats that repo as read-only
+  input, works in a private clone, and writes the branch to `branch.bundle` in the run's
+  archive directory after every build phase and on exit. `FL_RUN_ID` names the run.
+  Both are environment-only. (#133)
+- `tests/e2e-docker.bats` and an `e2e-docker` CI job: the first tests that run the real
+  container rather than a stubbed `docker`. Opt-in locally with `FL_E2E_DOCKER=1`. (#133)
+
+- `scripts/lint-docs.sh`, a zero-token docs-drift check wired in as a pre-commit hook (and
+  so into CI's `lint` job). It fails when a doc names a repo path that is not tracked,
+  cites a `path:<line>` line number, or when the `FL_*` table in
+  `docs/featureloop-config.md` disagrees with what the `bin/` scripts read — a variable
+  missing from either side, or a documented default that differs from the code's literal
+  default. Deliberate exceptions go in `scripts/lint-docs.allow`. (#153)
+- `docs/featureloop-config.md` now documents `FL_DEFAULT_BASE`, `FL_DRY_RUN`, `FL_CLAUDE`
+  and `FL_OAUTH_CREDS`, which the scripts read but the table omitted. (#153)
+
+### Changed
+
+- `feature-loop-docker` runs differently around the container now that the repo is
+  mounted read-only (see Security) — **behaviour you may notice** (#133):
+  - The worktree at `FL_WT_DIR` and the branch appear on the host **when the run ends**,
+    not while it runs. Watch a run through its archive directory instead: the runner
+    prints a `live status:` line, and `STATUS.md` and `logs/` there update as it goes.
+  - Run artefacts (`STATUS.md`, `logs/`, `failures/`, `retrospective.md`) are in
+    `$FL_ARCHIVE_DIR/runs/<RUN_ID>/` only; they are no longer copied under the
+    worktree's `tasks/`.
+  - The runner fetches `origin/<FL_BASE_BRANCH>` on the host before starting, so private
+    remotes work and the container needs no git credentials.
+  - Importing is fast-forward only. If the branch has commits of yours the run did not
+    start from, or the worktree has files in the way, the runner changes nothing, exits
+    non-zero and prints how to take the bundle's commits by hand.
+  - A second run for the same ticket continues from the existing branch.
+  - Edits a phase had not committed when the run ended are saved as `uncommitted.patch`
+    in the run's archive directory.
+  - `FL_WT_DIR` now means a host path under Docker. The runner must be started from the
+    repo's main checkout, not from a linked worktree, and it stays alive after the
+    container exits (it no longer `exec`s docker) to do the import.
+  - Running `bin/feature-loop` directly is unchanged.
+- CI: every job now runs on every pull request. The workflow-level `paths-ignore` skipped
+  `lint`, `test` and `validate-plugin` alike on docs-only PRs, so secret scanning,
+  markdownlint and the new docs check never ran on the changes they exist for. (#82)
+- CI: the `test` job is pinned to the `ubuntu-24.04` runner with `bats=1.10.0-1`, and logs
+  `bats --version`. When `ubuntu-latest` moved to 26.04 (bats 1.13.0) the "interrupted run
+  (SIGINT) skips the billable retrospective" test began failing on every PR; this restores
+  the last known-good environment until the cause is fixed in #157. (#83)
+- `ROADMAP.md` is now a pointer to the GitHub issues that carry the planned work, instead
+  of a checklist that had gone stale (it still listed publishing the repo as open). (#152)
+
+### Removed
+
+- The billing notice `feature-loop-docker` printed on every `--auth oauth` run. It warned
+  that headless runs bill from a separate monthly Agent SDK credit as of 2026-06-15;
+  Anthropic paused that change, so the warning was wrong. `FL_NO_BILLING_NOTICE`, which
+  silenced it, is now ignored. (#151)
+
+### Fixed
+
+- `docs/billing-and-auth.md`, the README billing callout and the runner's `--help` text
+  stated the paused 2026-06-15 billing change as fact. They now describe current
+  behaviour — `--auth oauth` runs draw from the plan's usage limits — carry a
+  "last verified" date, and cite `fl_claude()` instead of stale engine line numbers. (#151)
+- `docs/featureloop-config.md` listed `.devcontainer/Dockerfile` as the default for
+  `FL_DOCKERFILE`. The default is unset, falling back to `node:22-bookworm-slim`. (#70)
+- `docs/working-an-issue.md` pointed at a `docker/featureloop-base.Dockerfile` that does
+  not exist, so its setup snippet and manual gate build could not be run as written; it
+  now uses `.devcontainer/Dockerfile`. (#71)
+- `docs/working-an-issue.md` quoted a `STOP:` failure line the engine never prints; it
+  now quotes the real `Error: gates still failing after N iterations. …` message. (#89)
+- `commands/auto-feature.md` listed `ANTHROPIC_API_KEY` as a hard prerequisite. It now
+  documents both auth modes and accepts `--auth oauth` in its argument hint. (#91)
+
 ## [0.5.4] — 2026-05-31
 
 ### Fixed

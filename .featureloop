@@ -14,8 +14,8 @@ FL_RETROSPECTIVE=0
 FL_COMMIT_ATTRIBUTION=0
 
 # Build this repo's gate toolchain (golang + Node + pre-commit + bats + jq) as the base.
-# Set explicitly: the engine defaults FL_DOCKERFILE to empty (→ a neutral public base),
-# regardless of what the docs table lists as the default.
+# Set explicitly: FL_DOCKERFILE defaults to empty, which falls back to a neutral public
+# base that lacks this toolchain.
 FL_DOCKERFILE=.devcontainer/Dockerfile
 
 # Authoritative gate — the local mirror of CI. First failing command stops the chain.

@@ -1,0 +1,9 @@
+# Exceptions for scripts/lint-docs.sh — one per line, `#` starts a comment.
+#
+#   <repo path>   a path a doc mentions on purpose although it is not tracked
+#                 (for example a file the reader is told to create)
+#   FL_<NAME>     a variable that is deliberately undocumented, or documented
+#                 without being read by the bin/ scripts
+#
+# Keep this short. Every entry is a place where the docs and the repo disagree,
+# so say why next to it.

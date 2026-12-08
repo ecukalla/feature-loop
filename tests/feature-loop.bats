@@ -22,6 +22,15 @@ EOF
   chmod +x "$1/docker"
 }
 
+# Give the freshly `git init`ed repo in the current directory what the docker runner
+# needs before it starts a container: a commit, and an `origin` to fetch main from.
+_with_origin_main() {
+  git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+  git init -q --bare .git/origin.git
+  git remote add origin .git/origin.git
+  git push -q origin HEAD:main
+}
+
 @test "feature-loop --version prints a version" {
   run "$FL" --version
   [ "$status" -eq 0 ]
@@ -270,6 +279,7 @@ EOF
   (
     cd "$tmp" || exit 1
     git init -q
+    _with_origin_main
     echo 'FL_GATES=true' > .featureloop
     PATH="$stub:$PATH" ANTHROPIC_API_KEY=sk-test \
       FL_NO_SPINNER=1 NO_COLOR=1 FL_ASCII=1 CI=1 TERM=xterm-256color \
@@ -298,6 +308,7 @@ EOF
   (
     cd "$tmp" || exit 1
     git init -q
+    _with_origin_main
     echo 'FL_GATES=true' > .featureloop
     env -u FL_NO_SPINNER -u NO_COLOR -u FL_ASCII -u CI -u TERM \
       PATH="$stub:$PATH" ANTHROPIC_API_KEY=sk-test "$FLD" TKT slug
@@ -333,6 +344,7 @@ EOF
   (
     cd "$tmp" || exit 1
     git init -q
+    _with_origin_main
     echo 'FL_GATES=true' > .featureloop
     script -qec "$tmp/runner.sh" /dev/null
   ) > /dev/null 2>&1
@@ -450,6 +462,7 @@ EOF
   (
     cd "$work" || exit 1
     git init -q
+    _with_origin_main
     echo 'FL_GATES=true' > .featureloop
     TMPDIR="$tmpdir" PATH="$stub:$PATH" FL_OAUTH_CREDS=/nonexistent \
       "$FLD" --auth oauth TKT slug
@@ -460,6 +473,38 @@ EOF
 
   rm -rf "$tmpdir" "$stub" "$work"
   [ "$canary_intact" -eq 1 ]
+}
+
+# --- --auth oauth no longer prints a billing notice ----------------------------------
+
+@test "feature-loop-docker --auth oauth prints no billing notice; FL_NO_BILLING_NOTICE is ignored" {
+  # The notice warned about the 2026-06-15 Agent SDK billing change, which Anthropic
+  # paused. It must be gone, and the env var that silenced it must stay harmless.
+  stub="$(mktemp -d)"
+  work="$(mktemp -d)"
+  _stub_docker_logging_args "$stub" "$work"
+  echo '{"fake":"oauth-creds"}' > "$work/creds.json"
+  (cd "$work" && git init -q && _with_origin_main && echo 'FL_GATES=true' > .featureloop)
+
+  cd "$work"
+  PATH="$stub:$PATH" FL_OAUTH_CREDS="$work/creds.json" FL_ARCHIVE_DIR="$work/archive" \
+    run "$FLD" --auth oauth TKT slug
+  plain_status="$status"
+  plain_output="$output"
+  PATH="$stub:$PATH" FL_OAUTH_CREDS="$work/creds.json" FL_ARCHIVE_DIR="$work/archive" \
+    FL_NO_BILLING_NOTICE=1 run "$FLD" --auth oauth TKT slug
+  silenced_status="$status"
+  # Positive control: the stubbed run really reached `docker run` with the creds mount.
+  reached_run=0
+  grep -q 'creds.json:/home/fluser/.claude/.credentials.json' "$work/docker.log" && reached_run=1
+
+  cd "$REPO_ROOT"
+  rm -rf "$stub" "$work"
+  [ "$plain_status" -eq 0 ]
+  [ "$silenced_status" -eq 0 ]
+  [ "$reached_run" -eq 1 ]
+  [[ "$plain_output" != *"2026-06-15"* ]]
+  [[ "$plain_output" != *"WARNING"* ]]
 }
 
 # --- FL_ARCHIVE_DIR coupling between host runner and in-container engine -------------
@@ -484,6 +529,7 @@ EOF
   (
     cd "$tmp" || exit 1
     git init -q
+    _with_origin_main
     cat > .featureloop << EOF
 FL_GATES=true
 FL_ARCHIVE_DIR=$custom

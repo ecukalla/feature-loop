@@ -37,13 +37,13 @@ issue #11 and are reusable for every issue — recreate only if missing.
   FL_PLAN_FILE=tasks/plan.md
   FL_RETROSPECTIVE=0
   FL_GATES='pre-commit run --all-files && bats --print-output-on-failure tests/'
-  FL_DOCKERFILE=docker/featureloop-base.Dockerfile
+  FL_DOCKERFILE=.devcontainer/Dockerfile
   ```
 
-- **`docker/featureloop-base.Dockerfile`** — the default container base can't run this
-  repo's pre-commit hooks (`markdownlint` needs Node ≥ 22.20, `actionlint`/`gitleaks`
-  need Go ≥ 1.25, the manifest hook needs `jq`). This base carries all of them; the
-  overlay adds claude + agent-skills on top.
+- **`.devcontainer/Dockerfile`** — the default container base can't run this repo's
+  pre-commit hooks (`markdownlint` needs Node ≥ 22.20, `actionlint`/`gitleaks` need
+  Go ≥ 1.25, the manifest hook needs `jq`). This base carries all of them; the overlay
+  adds claude + agent-skills on top.
 
 - **Prerequisites:** Docker running, and Claude Code OAuth creds in the macOS Keychain
   (`Claude Code-credentials`). There's no `ANTHROPIC_API_KEY`, so runs use `--auth oauth`.
@@ -68,20 +68,26 @@ gh issue view "$ISSUE" --json body --jq .body > tasks/plan.md
 #   (plugin equivalent inside Claude Code:  /auto-feature ISSUE-<n> <slug>)
 ```
 
-This creates the worktree `.worktrees/$TICKET` on branch `feature/$TICKET-$SLUG` off
-`origin/main`, then runs build → test → CI gates → security → simplify with no prompts,
-looping fixes until the gates are green. It does **not** push.
+This fetches `origin/main`, then runs build → test → CI gates → security → simplify in the
+container with no prompts, looping fixes until the gates are green. The container sees
+your repo read-only and works on its own clone; when it exits, the runner brings the
+result back as branch `feature/$TICKET-$SLUG` in a worktree at `.worktrees/$TICKET`.
+It does **not** push. Run it again for the same ticket and it continues from that branch.
 
 ### 3. Watch it (optional, from a second terminal)
 
-Give it ~1–3 min for the overlay build, then the worktree files appear live on disk:
+Give it ~1–3 min for the overlay build. The runner then prints a `live status:` line
+naming the run's archive directory, where the status board and the phase logs appear as
+the run goes (the worktree itself only arrives when the run ends):
 
 ```bash
+RUN=$(ls -d ~/.feature-loop/runs/$TICKET-* | tail -n 1)
+
 # High-level board (macOS lacks `watch`, so loop it):
-while :; do clear; cat .worktrees/$TICKET/tasks/STATUS.md 2>/dev/null; sleep 2; done
+while :; do clear; cat "$RUN/STATUS.md" 2>/dev/null; sleep 2; done
 
 # One phase in detail:
-tail -f .worktrees/$TICKET/tasks/logs/build-1.log   # build-N / test-N / gates-N / security-N
+tail -f "$RUN/logs/build-1.log"   # build-N / test-N / gates-N / security-N
 ```
 
 ### 4. Review
@@ -92,8 +98,16 @@ git log  --oneline "origin/main..feature/$TICKET-$SLUG"
 git diff "origin/main..feature/$TICKET-$SLUG"
 ```
 
-The terminal prints `DONE: … is green` on success, or `STOP: gates still failing …` —
-in which case inspect `.worktrees/$TICKET/tasks/failures/*` and the matching log.
+The terminal prints `DONE: … is green` on success, or
+`Error: gates still failing after N iterations. See failures/ and logs/ in the run archive.`
+— that is the same `~/.feature-loop/runs/$TICKET-*/` directory. Either way the commits
+the run made are on the branch, in `.worktrees/$TICKET`. If a phase was cut off with
+edits it had not committed, they are saved next to the logs as `uncommitted.patch`;
+`git apply` it in the worktree to pick them up.
+
+If the runner says the branch was **not imported**, none of your commits or files were
+changed — it only ever fast-forwards, and will not write over what is yours. The message
+names the bundle and the `git fetch` that takes its commits under another branch name.
 
 ### 5. Push + open the PR
 
@@ -120,7 +134,7 @@ cd ".worktrees/$TICKET"
 
 # 3. Run the gates. The host may lack Node 22.20 / Go 1.25, so run them in the
 #    toolchain image for parity with CI:
-docker build -f ../../docker/featureloop-base.Dockerfile -t fl-gates ../../docker
+docker build -f ../../.devcontainer/Dockerfile -t fl-gates ../../.devcontainer
 docker run --rm -v "$PWD":/src:ro fl-gates bash -lc '
   git config --global --add safe.directory "*"
   git clone -q --no-hardlinks /src /work && cd /work
@@ -143,7 +157,7 @@ git branch -d "feature/$TICKET-$SLUG"
 git worktree prune                                 # clears any stale entries
 ```
 
-> The autonomous path's worktree records an in-container path (`/workspace/...`), so on
-> the host it shows as **prunable** in `git worktree list` after the run — that's
-> expected; `git worktree prune` clears it. The branch and its commits live in the
-> shared `.git`, so push/PR work fine from the main checkout regardless.
+> The autonomous path's worktree is created on the host by the runner, so it is an
+> ordinary worktree: `git worktree list` shows it, and you can push from it or from the
+> main checkout. Run artefacts are not in it — they stay under `~/.feature-loop/runs/`
+> until you delete them.

@@ -3,12 +3,11 @@ name: ci
 on:
   push:
     branches: [main]
+  # Every PR runs every job, docs-only ones included: the lint job is what scans for
+  # secrets (gitleaks), lints markdown and checks the docs against the code
+  # (scripts/lint-docs.sh), and a path filter here would skip all of that — and
+  # leave required checks unreported — for exactly the PRs that change docs.
   pull_request:
-    # Skip lint + test on PRs that only touch docs/markdown — contributors are
-    # expected to run `make lint` (pre-commit) locally for those changes.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
   workflow_dispatch:
 
 permissions:
@@ -23,13 +22,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
-      - uses: actions/setup-python@v6.2.0
+      - uses: actions/setup-python@v6.3.0
         with:
           python-version: "3.14"
-      - uses: actions/setup-go@v6.4.0
+      - uses: actions/setup-go@v6.5.0
         with:
           go-version: stable
-      - uses: actions/cache@v5.0.5
+      - uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
@@ -37,17 +36,40 @@ jobs:
       - run: pre-commit run --all-files --show-diff-on-failure
 
   test:
-    runs-on: ubuntu-latest
+    # Pinned on purpose — do not move back to ubuntu-latest without fixing the cause.
+    # When ubuntu-latest moved to 26.04 (apt bats 1.13.0), the "interrupted run (SIGINT)
+    # skips the billable retrospective" test started failing on every PR; the last
+    # green run was on 24.04 with bats 1.10.0. Runner image and bats are pinned together
+    # so the test environment only changes by an edit to this file. See #157.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.0
-      - run: sudo apt-get update && sudo apt-get install -y bats
+      - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
+      # Record the exact version in the log so drift is visible.
+      - run: bats --version
       - run: bats --print-output-on-failure tests/
+
+  e2e-docker:
+    # The only job that runs the real container; every other test stubs `docker`. It
+    # builds the overlay image and checks the workspace isolation end to end: the
+    # read-only mount holds, a repo owned by another user can be cloned, and the run's
+    # branch is imported on the host — also after a SIGTERM. Zero tokens: the "agent"
+    # is a script in the fixture repo. See tests/e2e-docker.bats (ISSUE-133).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
+      - run: docker version
+      - run: bats --print-output-on-failure tests/e2e-docker.bats
+        env:
+          FL_E2E_DOCKER: "1"
 
   validate-plugin:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.0
-      - uses: actions/setup-node@v6.4.0
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: "22"
       # Install the Claude CLI from the tracked, version-pinned lockfile in tools/
