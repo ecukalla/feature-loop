@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Nothing checked that the three version strings agree, so a partial version bump
+  passed every gate. `scripts/lint-plugin-manifests.sh` now fails when `FL_VERSION` in
+  `bin/feature-loop` or `bin/feature-loop-docker` differs from `version` in
+  `.claude-plugin/plugin.json`, or when either literal is missing or unreadable. It
+  also fails when `CHANGELOG.md` has no `## [X.Y.Z] — YYYY-MM-DD` heading for the
+  version. Its pre-commit hook now also runs when only those files change. (#69, #175)
+
 ## [0.6.0] — 2026-12-08
 
 ### Security

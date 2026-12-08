@@ -722,17 +722,43 @@ EOF
 
 # --- stricter manifest lint (issue #8): semver + source-path checks ------------------
 
+# _version_fixture <dir> <version>: everything the manifest lint reads — both manifests,
+# both bin/ scripts and a CHANGELOG.md — with every version string set to <version>.
+# Each test breaks one thing in it.
+_version_fixture() {
+  mkdir -p "$1/.claude-plugin" "$1/bin"
+  jq --arg v "$2" '.version = $v' "$REPO_ROOT/.claude-plugin/plugin.json" \
+    > "$1/.claude-plugin/plugin.json"
+  cp "$REPO_ROOT/.claude-plugin/marketplace.json" "$1/.claude-plugin/marketplace.json"
+  _set_fl_version "$2" "$REPO_ROOT/bin/feature-loop" > "$1/bin/feature-loop"
+  _set_fl_version "$2" "$REPO_ROOT/bin/feature-loop-docker" > "$1/bin/feature-loop-docker"
+  printf '# Changelog\n\n## [Unreleased]\n\n## [%s] — 2026-01-02\n\n### Added\n\n- A thing.\n' \
+    "$2" > "$1/CHANGELOG.md"
+}
+
+# _set_fl_version <version> <file>: print <file> with its FL_VERSION literal set to
+# <version>.
+_set_fl_version() {
+  sed "s/^readonly FL_VERSION=\".*\"\$/readonly FL_VERSION=\"$1\"/" "$2"
+}
+
+# _edit <file> <command...>: replace <file> with the output of `<command...> <file>`.
+_edit() {
+  local file="$1"
+  shift
+  "$@" "$file" > "$file.new"
+  mv "$file.new" "$file"
+}
+
 @test "lint-plugin-manifests passes on the repo's own manifests" {
   run "$LINT"
   [ "$status" -eq 0 ]
+  [[ "$output" == *"Manifest lint passed"* ]]
 }
 
 @test "lint-plugin-manifests rejects a non-semver version in plugin.json" {
   tmp="$(mktemp -d)"
-  mkdir "$tmp/.claude-plugin"
-  jq '.version = "not-semver"' "$REPO_ROOT/.claude-plugin/plugin.json" \
-    > "$tmp/.claude-plugin/plugin.json"
-  cp "$REPO_ROOT/.claude-plugin/marketplace.json" "$tmp/.claude-plugin/marketplace.json"
+  _version_fixture "$tmp" not-semver
   run "$LINT" "$tmp"
   rm -rf "$tmp"
   [ "$status" -eq 1 ]
@@ -741,10 +767,8 @@ EOF
 
 @test "lint-plugin-manifests rejects a non-semver version in a marketplace plugin entry" {
   tmp="$(mktemp -d)"
-  mkdir "$tmp/.claude-plugin"
-  cp "$REPO_ROOT/.claude-plugin/plugin.json" "$tmp/.claude-plugin/plugin.json"
-  jq '.plugins[0].version = "v1.0"' "$REPO_ROOT/.claude-plugin/marketplace.json" \
-    > "$tmp/.claude-plugin/marketplace.json"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/.claude-plugin/marketplace.json" jq '.plugins[0].version = "v1.0"'
   run "$LINT" "$tmp"
   rm -rf "$tmp"
   [ "$status" -eq 1 ]
@@ -753,15 +777,166 @@ EOF
 
 @test "lint-plugin-manifests rejects a marketplace source path that does not resolve" {
   tmp="$(mktemp -d)"
-  mkdir "$tmp/.claude-plugin"
-  cp "$REPO_ROOT/.claude-plugin/plugin.json" "$tmp/.claude-plugin/plugin.json"
-  jq '.plugins[0].source = "./does-not-exist"' \
-    "$REPO_ROOT/.claude-plugin/marketplace.json" \
-    > "$tmp/.claude-plugin/marketplace.json"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/.claude-plugin/marketplace.json" jq '.plugins[0].source = "./does-not-exist"'
   run "$LINT" "$tmp"
   rm -rf "$tmp"
   [ "$status" -eq 1 ]
   [[ "$output" == *"does not resolve"* ]]
+}
+
+# --- version drift (#69) and the CHANGELOG heading (#175) ----------------------------
+# The release workflow tags plugin.json's version, so the three version strings must
+# agree and CHANGELOG.md must have that version's section before a release PR merges.
+
+@test "lint-plugin-manifests passes when the three version strings and the CHANGELOG agree" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Manifest lint passed"* ]]
+}
+
+@test "lint-plugin-manifests reports version drift when plugin.json differs" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.4
+  _edit "$tmp/bin/feature-loop" _set_fl_version 1.2.3
+  _edit "$tmp/bin/feature-loop-docker" _set_fl_version 1.2.3
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"version drift"* ]]
+  [[ "$output" == *'.claude-plugin/plugin.json has "1.2.4"'* ]]
+  [[ "$output" == *'bin/feature-loop has "1.2.3"'* ]]
+}
+
+@test "lint-plugin-manifests reports version drift when FL_VERSION in bin/feature-loop differs" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/bin/feature-loop" _set_fl_version 1.2.4
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"version drift"* ]]
+  [[ "$output" == *'bin/feature-loop has "1.2.4"'* ]]
+}
+
+@test "lint-plugin-manifests reports version drift when FL_VERSION in bin/feature-loop-docker differs" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/bin/feature-loop-docker" _set_fl_version 1.2.4
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"version drift"* ]]
+  [[ "$output" == *'bin/feature-loop-docker has "1.2.4"'* ]]
+}
+
+@test "lint-plugin-manifests rejects a bin/ script with no FL_VERSION literal" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/bin/feature-loop-docker" sed '/FL_VERSION=/d'
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"version drift: cannot read the version from bin/feature-loop-docker"* ]]
+}
+
+@test "lint-plugin-manifests rejects an FL_VERSION literal it cannot parse" {
+  # Unquoted: the check reads only `readonly FL_VERSION="X.Y.Z"`, so a reformatted
+  # literal must fail loudly rather than be skipped.
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/bin/feature-loop" sed 's/^readonly FL_VERSION=.*/readonly FL_VERSION=1.2.3/'
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"version drift: cannot read the version from bin/feature-loop:"* ]]
+}
+
+@test "lint-plugin-manifests does not let three empty version strings pass as equal" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  _edit "$tmp/.claude-plugin/plugin.json" jq 'del(.version)'
+  _edit "$tmp/bin/feature-loop" _set_fl_version ""
+  _edit "$tmp/bin/feature-loop-docker" _set_fl_version ""
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read the version from .claude-plugin/plugin.json"* ]]
+  [[ "$output" == *"cannot read the version from bin/feature-loop:"* ]]
+  [[ "$output" == *"cannot read the version from bin/feature-loop-docker:"* ]]
+}
+
+@test "lint-plugin-manifests rejects a version with no CHANGELOG heading" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  printf '# Changelog\n\n## [Unreleased]\n\n## [1.2.2] — 2026-01-01\n\n- Old.\n' \
+    > "$tmp/CHANGELOG.md"
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'CHANGELOG.md has no "## [1.2.3] — YYYY-MM-DD" heading'* ]]
+}
+
+@test "lint-plugin-manifests rejects a missing CHANGELOG.md" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  rm "$tmp/CHANGELOG.md"
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"CHANGELOG.md not found"* ]]
+}
+
+@test "lint-plugin-manifests rejects a missing bin/ script" {
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  rm "$tmp/bin/feature-loop"
+  run "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot read the version from bin/feature-loop: file not found"* ]]
+}
+
+@test "lint-plugin-manifests accepts only an exact '## [X.Y.Z] — YYYY-MM-DD' heading" {
+  # The separator is an em dash (U+2014). A hyphen, an en dash, a missing or malformed
+  # date, another heading level, or a different version that merely shares a prefix or
+  # matches a regex with unescaped dots must not count.
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  accepted=""
+  for heading in \
+    '## [1.2.3]' \
+    '## [1.2.3] - 2026-01-02' \
+    '## [1.2.3] – 2026-01-02' \
+    '## [1.2.3] — 2026-1-2' \
+    '## [1.2.3] — ' \
+    '### [1.2.3] — 2026-01-02' \
+    '## 1.2.3 — 2026-01-02' \
+    '## [1.2.30] — 2026-01-02' \
+    '## [1x2x3] — 2026-01-02'; do
+    printf '# Changelog\n\n%s\n\n- Notes.\n' "$heading" > "$tmp/CHANGELOG.md"
+    "$LINT" "$tmp" > /dev/null 2>&1 && accepted="${accepted}[$heading] "
+  done
+  rm -rf "$tmp"
+  echo "accepted: $accepted"
+  [ -z "$accepted" ]
+}
+
+@test "lint-plugin-manifests checks versions under the system bash (3.2 on macOS)" {
+  [ -x /bin/bash ] || skip "no /bin/bash"
+  tmp="$(mktemp -d)"
+  _version_fixture "$tmp" 1.2.3
+  run /bin/bash "$LINT" "$tmp"
+  pass_status="$status"
+  _edit "$tmp/bin/feature-loop-docker" _set_fl_version 1.2.4
+  run /bin/bash "$LINT" "$tmp"
+  rm -rf "$tmp"
+  [ "$pass_status" -eq 0 ]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'version drift'*'bin/feature-loop-docker has "1.2.4"'* ]]
 }
 
 # --- regression: marketplace name must differ from the plugin name (ISSUE-11) --------
