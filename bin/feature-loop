@@ -9,7 +9,8 @@
 #   1. worktree off origin/<base> on feature/<TICKET>-<slug>
 #   2. /build         (the ONLY writer) ← plan + tasks/failures/*.md
 #   3-5. parallel READ-ONLY gates: /test, project gates ($FL_GATES), security audit
-#   6. loop fixes through /build until green, then /code-simplify + re-verify
+#   6. loop fixes through /build until green, then /code-simplify + re-verify; a
+#      simplify that breaks a gate is reverted and the green tip ships
 #
 # State → <worktree>/tasks/STATUS.md. Runs each `claude -p` with
 # --dangerously-skip-permissions, so use it inside a container (see feature-loop-docker).
@@ -226,6 +227,9 @@ command -v timeout > /dev/null 2>&1 && FL_TIMEOUT=(timeout -k 30 "$FL_PHASE_TIME
 RUN_START_EPOCH="$(date +%s)"
 RUN_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 OUTCOME="unknown"
+# What became of the post-green /code-simplify pass, for summary.json: done | skipped |
+# reverted. Anything that never got that far (not green, interrupted) reports skipped.
+SIMPLIFY_RESULT="skipped"
 # New (previously untracked) files the engine itself committed, listed in STATUS.md so a
 # reviewer sees anything a phase left behind that went into the branch.
 ENGINE_NEW_FILES=""
@@ -296,9 +300,11 @@ if [ "$ISOLATED" -eq 1 ]; then
   WT_LABEL="isolated clone, discarded on exit — the branch is exported as \`branch.bundle\`"
   SEE_STATUS="STATUS.md in the run archive"
   SEE_FAILURES="See failures/ and logs/ in the run archive."
+  SEE_SIMPLIFY="See simplify-failures/ in the run archive."
 else
   SEE_STATUS="tasks/STATUS.md"
   SEE_FAILURES="See tasks/failures/ and tasks/logs/."
+  SEE_SIMPLIFY="See tasks/simplify-failures/."
   GIT_COMMON_DIR="$(cd "$REPO_ROOT" && git rev-parse --git-common-dir)"
   case "$GIT_COMMON_DIR" in /*) : ;; *) GIT_COMMON_DIR="$REPO_ROOT/$GIT_COMMON_DIR" ;; esac
   WT_DIR="${FL_WT_DIR:-$REPO_ROOT/.worktrees/$TICKET}"
@@ -321,6 +327,8 @@ if [ "$ISOLATED" -eq 1 ] && [ ! -e tasks/logs ]; then
   ln -s "$RUN_DIR/logs" tasks/logs
 fi
 mkdir -p tasks/logs tasks/failures
+# A worktree reused from an earlier run may hold that run's simplify verdict; it is not this one's.
+rm -rf tasks/simplify-failures
 cp "$REPO_ROOT/$FL_PLAN_FILE" tasks/plan.md
 [ -f "$REPO_ROOT/tasks/todo.md" ] && cp "$REPO_ROOT/tasks/todo.md" tasks/todo.md || true
 [ -f "$REPO_ROOT/SPEC.md" ] && cp "$REPO_ROOT/SPEC.md" SPEC.md || true
@@ -628,9 +636,9 @@ fl_export_bundle() {
     mv -f "$dir/branch.bundle.tmp" "$dir/branch.bundle"
 }
 
-# Isolated mode: save the edits the run left uncommitted (a phase that timed out, a
-# simplify pass that broke the gates) as <dir>/uncommitted.patch; they would otherwise be
-# lost with the clone. It applies on top of the exported branch. New files are included,
+# Isolated mode: save the edits the run left uncommitted (a phase that was cut off, a run
+# that never went green) as <dir>/uncommitted.patch; they would otherwise be lost with
+# the clone. It applies on top of the exported branch. New files are included,
 # except an untracked SPEC.md, which the engine itself copied in from the source.
 # Exit-time only: `add -N` touches the index, which must not happen under a running phase.
 fl_export_patch() {
@@ -659,6 +667,7 @@ archive_run() {
   # this copy is a no-op.)
   [ -d tasks/logs ] && cp -R tasks/logs "$arc_dir/" 2> /dev/null || true
   [ -d tasks/failures ] && cp -R tasks/failures "$arc_dir/" 2> /dev/null || true
+  [ -d tasks/simplify-failures ] && cp -R tasks/simplify-failures "$arc_dir/" 2> /dev/null || true
 
   if [ "$ISOLATED" -eq 1 ]; then
     fl_export_bundle "$arc_dir" || true
@@ -677,6 +686,7 @@ archive_run() {
   "branch":         "$BRANCH",
   "base_branch":    "$FL_BASE_BRANCH",
   "outcome":        "$outcome",
+  "simplify":       "$SIMPLIFY_RESULT",
   "dry_run":        $dry_json,
   "iterations":     $ITER,
   "max_iterations": $FL_MAX_ITERS,
@@ -695,6 +705,7 @@ EOF
     echo "- Branch:      \`$BRANCH\`"
     echo "- Base branch: \`$FL_BASE_BRANCH\`"
     echo "- Outcome:     **$outcome**$dry_label"
+    echo "- Simplify:    $SIMPLIFY_RESULT"
     echo "- Iterations:  $ITER / $FL_MAX_ITERS"
     echo "- Duration:    ${duration}s"
     echo "- Started:     $RUN_STARTED_AT"
@@ -920,6 +931,14 @@ fl_commit_simplify() {
   fl_commit_worktree "refactor(${TICKET}): apply /code-simplify cleanup"
 }
 
+# Put the worktree back to GREEN_SHA: tracked files, commits simplify made on its own
+# despite its prompt, and the untracked files it created. No -x: ignored paths stay —
+# tasks/ holds this run's plan, logs and verdicts — and so does the engine's SPEC.md.
+fl_restore_green() {
+  git reset -q --hard "$GREEN_SHA"
+  git clean -fdq -e SPEC.md
+}
+
 GREEN=0
 for i in $(seq 1 "$FL_MAX_ITERS"); do
   ITER="$i"
@@ -945,6 +964,17 @@ if [ "$GREEN" -ne 1 ]; then
   exit 1
 fi
 
+# ---- after green: /code-simplify, best-effort polish (ISSUE-139) ----
+# The green gate checked HEAD plus whatever the build left uncommitted, so commit that
+# first. GREEN_SHA then holds what passed, and both ways out of a failed simplify (a
+# timeout, a broken gate) return to it without losing any of the build's work.
+fl_commit_worktree "chore(${TICKET}): commit build changes left uncommitted"
+GREEN_SHA="$(git rev-parse HEAD)"
+# Isolated mode: as after each build, let that commit survive the container being killed.
+if [ "$ISOLATED" -eq 1 ]; then
+  fl_export_bundle "$RUN_DIR" || true
+fi
+
 ST_SIMP="running (since $(date '+%H:%M:%S'))"
 render_status
 simplify_rc=0
@@ -952,8 +982,8 @@ spin "Code simplify" "tasks/logs/simplify.log" -- fl_claude "$FL_SIMPLIFY_PROMPT
 
 if fl_timed_out "$simplify_rc"; then
   # Simplify is optional post-green polish; a timeout must not sink an already-green
-  # tip. Drop its partial, uncommitted edits and ship the green commit (ISSUE-48).
-  git checkout -- . 2> /dev/null || true
+  # tip. Drop whatever it left, new files included, and ship the green commit (ISSUE-48).
+  fl_restore_green
   ST_SIMP="skipped (timed out after ${FL_PHASE_TIMEOUT}s)"
   warn "code-simplify timed out after ${FL_PHASE_TIMEOUT}s; shipping the green tip without it."
 else
@@ -962,9 +992,9 @@ else
   # finding that FL_GATES alone never sees (test + security run through `claude -p`), so a
   # project-gate-only re-check shipped a regressed tip as green (ISSUE-59). run_gates is
   # the loop's own green signal (it writes tasks/failures/*.md), so re-running it here
-  # holds simplify — new files included — to the same bar as the build. failures/ is empty
-  # at the green break (run_build clears it each iteration); clear it again to be explicit
-  # about a fresh verdict.
+  # holds simplify — new files included — to the same bar as the build; failing that bar
+  # gets it reverted (below). failures/ is empty at the green break (run_build clears it
+  # each iteration); clear it again to be explicit about a fresh verdict.
   # "parent" mode runs the project gate in this shell so a mid-run abort during the
   # in-place FL_GATES fallback still fails the run instead of shipping masked-green: the
   # loop body backgrounds every gate, so this post-green re-check is the only place an
@@ -972,14 +1002,22 @@ else
   rm -f tasks/failures/*.md
   run_gates parent
   if ls tasks/failures/*.md > /dev/null 2>&1; then
-    ST_SIMP="broke gates -> tasks/failures/"
-    render_status
-    warn "code-simplify broke the gates. ${SEE_FAILURES}"
-    OUTCOME="broke-simplify"
-    exit 1
+    # Simplify is best-effort polish, so a simplify that breaks a gate neither ships nor
+    # fails the run (ISSUE-139): put the tree back to the green commit and finish green.
+    # The re-check's verdict moves to tasks/simplify-failures/ for the archive; failures/
+    # is left empty, as on any green exit. The gate rows go back to the green commit's.
+    mkdir -p tasks/simplify-failures
+    mv -f tasks/failures/*.md tasks/simplify-failures/
+    fl_restore_green
+    SIMPLIFY_RESULT="reverted"
+    ST_SIMP="reverted (broke gates) -> tasks/simplify-failures/"
+    ST_TEST="pass" ST_PIPE="pass" ST_SEC="pass"
+    warn "code-simplify broke the gates; reverted to the green commit ${GREEN_SHA:0:12}. ${SEE_SIMPLIFY}"
+  else
+    fl_commit_simplify
+    SIMPLIFY_RESULT="done"
+    ST_SIMP="done"
   fi
-  fl_commit_simplify
-  ST_SIMP="done"
 fi
 render_status
 # Final summary in a green header (the one place a non-blue header is used).

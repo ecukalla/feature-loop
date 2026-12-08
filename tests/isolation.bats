@@ -35,7 +35,8 @@ setup() {
   # A stand-in for the agent: the build phase commits one file in the tree it is run in;
   # every other phase (gates, simplify) does nothing, so the gates pass. STUB_DIRTY=1
   # also leaves uncommitted work behind; STUB_IDENT= commits with no identity of its own;
-  # STUB_SIMPLIFY=1 makes the simplify phase edit a file (the engine commits that itself).
+  # STUB_SIMPLIFY=1 makes the simplify phase edit a file (the engine commits that itself);
+  # STUB_SIMPLIFY=junk also has it leave a new file behind.
   STUB="$TMP/stub"
   mkdir "$STUB"
   cat > "$STUB/claude" << 'EOF'
@@ -54,6 +55,7 @@ case "$*" in
     ;;
   *code-simplification*)
     if [ -n "${STUB_SIMPLIFY:-}" ]; then echo simplified >> README.md; fi
+    if [ "${STUB_SIMPLIFY:-}" = junk ]; then echo junk > junk.txt; fi
     ;;
 esac
 exit 0
@@ -220,6 +222,23 @@ _import() { # <run-id>
   _import TKT-run1
   [ "$(git -C "$SRC" rev-list --count main..feature/TKT-slug)" -eq 2 ]
   [ "$(tail -n 1 <(git -C "$SRC" show feature/TKT-slug:README.md))" = "simplified" ]
+}
+
+@test "FL_SRC_DIR: a simplify that breaks a gate is reverted — the bundle ends at the green commit, no patch" {
+  # The project gate rejects simplify's edit. The run ships green; what it hands back is
+  # the build's commit, and nothing simplify left behind travels as uncommitted.patch.
+  echo "FL_GATES='! grep -q simplified README.md'" >> "$SRC/.featureloop"
+
+  STUB_SIMPLIFY=junk _run_isolated TKT-run1
+  [ ! -e "$ARC/runs/TKT-run1/uncommitted.patch" ]
+  [ "$status" -eq 0 ]
+  grep -q '"outcome": *"green"' "$ARC/runs/TKT-run1/summary.json"
+  grep -q '"simplify": *"reverted"' "$ARC/runs/TKT-run1/summary.json"
+  [ -f "$ARC/runs/TKT-run1/simplify-failures/pipeline.md" ]
+
+  _import TKT-run1
+  [ "$(git -C "$SRC" rev-list --count main..feature/TKT-slug)" -eq 1 ]
+  [ "$(git -C "$SRC" log -1 --format=%s feature/TKT-slug)" = "feat: built 1" ]
 }
 
 @test "FL_SRC_DIR: a run that commits nothing leaves no bundle" {

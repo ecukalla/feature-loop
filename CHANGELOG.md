@@ -37,6 +37,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A `/code-simplify` pass that breaks a gate no longer fails the run** — the
+  `broke-simplify` outcome is gone. Simplify is best-effort polish after the run is
+  already green: when the re-check fails, the engine puts the worktree back to the green
+  commit (simplify's edits, new files and any commit it made are dropped), keeps the
+  gates' failure files in `tasks/simplify-failures/` (archived as `simplify-failures/`),
+  and finishes **green**. Anything that read `broke-simplify` should read the new
+  `simplify` field instead. Minor-version change. (#139, supersedes #66)
+- `summary.json` has a `"simplify"` field: `done`, `reverted`, or `skipped` (timed out,
+  or the run never went green). `summary.md` shows it too. (#139)
 - The loop's gates now see untracked files. The project gate runs against a copy of the
   worktree that includes new files that are not ignored, not only changes to tracked
   files; `tasks/` and the engine's `SPEC.md` are still left out. A new file the build
@@ -84,6 +93,11 @@ All notable changes to this project are documented here. The format follows
 - New files created by `/code-simplify` were dropped: the post-simplify gate and commit
   took only changes to tracked files. They are now gated and committed, and `STATUS.md`
   lists every new file the engine commits. (#139, supersedes #98)
+- Edits the build left uncommitted were committed under the
+  `refactor(<TICKET>): apply /code-simplify cleanup` message, or thrown away when
+  simplify timed out. The engine now commits them on their own before simplify runs
+  (`chore(<TICKET>): commit build changes left uncommitted`). (#139)
+- A `/code-simplify` timeout left the new files it had created in the worktree. (#139)
 - `docs/billing-and-auth.md`, the README billing callout and the runner's `--help` text
   stated the paused 2026-06-15 billing change as fact. They now describe current
   behaviour — `--auth oauth` runs draw from the plan's usage limits — carry a
