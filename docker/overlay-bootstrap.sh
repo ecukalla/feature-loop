@@ -9,9 +9,10 @@
 set -eu
 
 NODE_VERSION="${NODE_VERSION:-22.20.0}"
-# Pinned agent-skills commit (override to move it). Installed from a local clone, so
-# `claude plugin install` never clones from github (slim images have no ssh client).
-AGENT_SKILLS_REF="${AGENT_SKILLS_REF:-7338cf0a5a9557275e3cd8dc520002e59215e0a7}"
+# Pinned agent-skills commit: the 0.6.19 release (override to move it). Pinned by commit,
+# not tag, so the code cannot change under the same name. Installed from a local clone,
+# so `claude plugin install` never clones from github (slim images have no ssh client).
+AGENT_SKILLS_REF="${AGENT_SKILLS_REF:-57d90c8b288b6d87787e6451f24af6e095ef4488}"
 export DEBIAN_FRONTEND=noninteractive
 
 if ! command -v apt-get > /dev/null 2>&1; then
