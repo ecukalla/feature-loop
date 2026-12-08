@@ -747,6 +747,82 @@ EOF
   grep -qF '.devcontainer/**' "$REPO_ROOT/.github/workflows/devcontainer.yml"
 }
 
+# --- regression: the build → verify → fix loop retries until green (ISSUE-65) ---------
+
+@test "feature-loop retries a failed gate and reaches green on iteration 2 (ISSUE-65)" {
+  # Every other engine-driving test pins FL_MAX_ITERS=1, so the loop never ran twice. Here
+  # the test gate fails on iteration 1 only. The loop must run a second build that still
+  # has the failure file to read and is told about it ("the previous iteration's gates
+  # failed"), clear the file, gate again, and go green on iteration 2 with nothing open.
+  # The stub keeps its state in $state, outside the worktree: build N bumps a counter and
+  # records its prompt and what tasks/failures/ held when it ran.
+  tmp="$(mktemp -d)"
+  state="$tmp/state"
+  wt="$tmp/wt"
+  mkdir "$state"
+  cat > "$tmp/claude" << 'EOF'
+#!/usr/bin/env bash
+# feature-loop invokes: claude --dangerously-skip-permissions ... -p <prompt>
+prompt="${*: -1}"
+case "$prompt" in
+  *incremental-implementation*) # the build
+    n=$(($(cat "$STATE/iter" 2> /dev/null || echo 0) + 1))
+    echo "$n" > "$STATE/iter"
+    printf '%s\n' "$prompt" > "$STATE/build-$n.prompt"
+    ls tasks/failures > "$STATE/build-$n.failures"
+    ;;
+  *test-driven-development*) # the test gate: fails on iteration 1 only
+    if [ "$(cat "$STATE/iter")" = 1 ]; then echo 'add the missing test' > tasks/failures/test.md; fi
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$tmp/claude"
+
+  rc=0
+  (
+    cd "$tmp" || exit 1
+    git init --bare -q upstream.git
+    git init -q -b main work
+    cd work || exit 1
+    echo 'FL_GATES=true' > .featureloop
+    mkdir tasks
+    echo 'todo' > tasks/plan.md
+    echo x > README.md
+    git add -A
+    git -c user.email=t@t -c user.name=t commit -qm init
+    git remote add origin ../upstream.git
+    git push -q origin main
+    STATE="$state" FL_CLAUDE="$tmp/claude" FL_MAX_ITERS=2 FL_ARCHIVE_DIR="$tmp/arc" \
+      FL_BASE_BRANCH=main FL_RETROSPECTIVE=0 FL_WT_DIR="$wt" \
+      "$FL" TKT slug
+  ) > "$tmp/out.txt" 2>&1 || rc=$?
+  cat "$tmp/out.txt" # shown only when the test fails
+
+  summary="$(cat "$tmp/arc/runs"/TKT-*/summary.json 2> /dev/null || true)"
+  builds="$(cat "$state/iter" 2> /dev/null || true)"
+  note1=0
+  grep -q "previous iteration's gates failed" "$state/build-1.prompt" 2> /dev/null && note1=1
+  note2=0
+  grep -q "previous iteration's gates failed" "$state/build-2.prompt" 2> /dev/null && note2=1
+  seen1="$(cat "$state/build-1.failures" 2> /dev/null || true)"
+  seen2="$(cat "$state/build-2.failures" 2> /dev/null || true)"
+  left="$(ls -A "$wt/tasks/failures" 2> /dev/null || true)"
+
+  rm -rf "$tmp"
+  [ "$rc" -eq 0 ]
+  echo "$summary" | grep -q '"outcome": *"green"'
+  echo "$summary" | grep -q '"iterations": *2,'
+  [ "$builds" = 2 ]
+  # Build 1 starts clean; build 2 is told about the failure and can still read it.
+  [ "$note1" -eq 0 ]
+  [ -z "$seen1" ]
+  [ "$note2" -eq 1 ]
+  [ "$seen2" = "test.md" ]
+  # The failure was cleared once handed over: nothing is left open on a green run.
+  [ -z "$left" ]
+}
+
 # --- regression: a green run commits the /code-simplify changes (ISSUE-41) -----------
 
 @test "green run commits the code-simplify changes, leaving a clean worktree" {
