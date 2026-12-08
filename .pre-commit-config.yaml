@@ -46,12 +46,14 @@ repos:
 
   - repo: local
     hooks:
+      # Also triggered by the files that carry the version, so a bump to only one of
+      # the three version strings, or a CHANGELOG that lacks its section, is caught.
       - id: lint-plugin-manifests
-        name: lint plugin manifests (semver + source paths)
+        name: lint plugin manifests (semver, source paths, version drift, CHANGELOG)
         entry: scripts/lint-plugin-manifests.sh
         language: system
         pass_filenames: false
-        files: ^\.claude-plugin/.*\.json$
+        files: ^(\.claude-plugin/.*\.json|bin/feature-loop(-docker)?|CHANGELOG\.md)$
       # Docs drift: a path a doc names must exist, no `path:<line>` citations, and the
       # FL_* table must match what the bin/ scripts read. always_run, because deleting
       # or renaming a file can break a doc that the commit itself does not touch.

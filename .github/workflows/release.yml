@@ -1,0 +1,135 @@
+name: release
+
+# Merging the release PR releases (#175). A push to main that changes
+# .claude-plugin/plugin.json checks the version, tags the pushed commit vX.Y.Z and
+# publishes a GitHub release whose notes are that version's CHANGELOG section
+# (scripts/release-notes.sh). Safe to re-run: a version that is already released is
+# skipped, and a tag left by a run that failed before publishing is published from.
+# A manual run is a dry run unless `dry_run` is unticked. See CONTRIBUTING.md
+# ("Releasing").
+
+on:
+  push:
+    branches: [main]
+    paths: [.claude-plugin/plugin.json]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: print the tag, target commit and notes; create nothing"
+        type: boolean
+        default: true
+
+# Pushing the tag and creating the release need contents: write. This workflow runs
+# only on pushes to main and on manual dispatch, never on pull requests.
+permissions:
+  contents: write
+
+# One release run at a time, and never cancel one halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          fetch-depth: 0 # full history
+          fetch-tags: true
+
+      - name: Read the version from plugin.json
+        id: version
+        run: |
+          version="$(jq -r '.version // empty' .claude-plugin/plugin.json)"
+          if [ -z "$version" ]; then
+            echo "::error file=.claude-plugin/plugin.json::no .version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version: $version"
+
+      # Fails when the three version strings differ, or when CHANGELOG.md has no
+      # "## [X.Y.Z] — YYYY-MM-DD" heading for the version.
+      - name: Check the version strings and the CHANGELOG
+        run: scripts/lint-plugin-manifests.sh
+
+      - name: Write the release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          # A push is a real run; a manual run is a dry run unless dry_run is unticked.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          tag="v$VERSION"
+
+          # 1. Already released (a plugin.json edit that is not a version bump, or a
+          #    re-run): nothing to do. Any lookup error other than "not found" stops.
+          if lookup="$(gh release view "$tag" --json url --jq .url 2>&1)"; then
+            echo "::notice::$tag is already released ($lookup); nothing to do"
+            exit 0
+          elif [[ "$lookup" != *"release not found"* ]]; then
+            echo "::error::could not look up release $tag: $lookup"
+            exit 1
+          fi
+
+          # 2. Tagged but not released (an earlier run failed after pushing the tag):
+          #    publish from the existing tag. 3. Otherwise tag the pushed commit first.
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            tagged=true
+            commit="$(git rev-parse "$tag^{commit}")"
+          else
+            rc=$?
+            if [ "$rc" -ne 2 ]; then
+              echo "::error::git ls-remote failed (exit $rc)"
+              exit 1
+            fi
+            tagged=false
+            commit="$TARGET"
+          fi
+
+          set -- --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          # A pre-release version (1.2.3-rc.1, not 1.2.3+build-1) is a pre-release.
+          case "${VERSION%%+*}" in *-*) set -- "$@" --prerelease ;; esac
+
+          if [ "$DRY_RUN" = true ]; then
+            if [ "$tagged" = true ]; then
+              echo "::notice::dry run: would publish release $tag from the existing tag ($commit)"
+            else
+              echo "::notice::dry run: would tag $commit as $tag and publish release $tag"
+            fi
+            echo "tag:    $tag"
+            echo "commit: $commit"
+            echo "gh release create $tag $*"
+            echo "notes:  printed by the step above"
+            exit 0
+          fi
+
+          # A manual run can pick any branch; only main is released.
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::releases are made from main, not $REF (a dry run works from any branch)"
+            exit 1
+          fi
+
+          if [ "$tagged" = false ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "$tag" "$TARGET"
+            git push origin "refs/tags/$tag"
+          fi
+          gh release create "$tag" "$@"
+          echo "::notice::released $tag at $commit"
