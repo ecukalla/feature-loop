@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Merging the release PR now releases.** A new `release` workflow runs when a push to
+  `main` changes `.claude-plugin/plugin.json`. It checks the version, tags the commit
+  `vX.Y.Z` and publishes the GitHub release, with that version's CHANGELOG section as
+  the notes. If the version is already released, the run does nothing. If an earlier
+  run pushed the tag and then failed, the next run publishes the release from that tag.
+  A version with a `-` is published as a pre-release, and a manual run is a dry run by
+  default. CONTRIBUTING's "Releasing" describes the new process. (#175)
 - `scripts/release-notes.sh X.Y.Z` prints a version's release notes. It takes that
   version's CHANGELOG section, joins the hard-wrapped lines and adds a link that
   compares the version with the previous one. (#175)

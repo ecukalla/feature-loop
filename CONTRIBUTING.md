@@ -47,5 +47,33 @@ shellcheck/shfmt/markdownlint/gitleaks-clean.
 
 ## Releasing
 
-Bump `FL_VERSION` in `bin/feature-loop` and `bin/feature-loop-docker`, the `version`
-in `.claude-plugin/plugin.json`, and the `CHANGELOG.md` heading; then tag `vX.Y.Z`.
+To release, open a release PR and merge it. The PR does two things:
+
+1. **Bumps the three version strings** to the new `X.Y.Z`: `FL_VERSION` in
+   `bin/feature-loop` and in `bin/feature-loop-docker`, and `version` in
+   `.claude-plugin/plugin.json`.
+2. **Rolls the CHANGELOG.** Rename `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD` (the
+   separator is an em dash), add a new empty `## [Unreleased]` above it, and update the
+   link references at the bottom of the file.
+
+`scripts/lint-plugin-manifests.sh` runs in pre-commit and CI. It fails the PR when the
+three version strings differ, or when `CHANGELOG.md` has no heading for the version.
+Run `scripts/release-notes.sh X.Y.Z` to preview the release notes.
+
+When the PR merges, the `release` workflow (`.github/workflows/release.yml`) tags the
+merge commit `vX.Y.Z` and publishes the GitHub release. The release notes are that
+version's CHANGELOG section with the wrapped lines joined, plus a link that compares it
+with the previous version. A version with a `-` in it, such as `1.2.0-rc.1`, is
+published as a pre-release. Don't create the tag yourself.
+
+The workflow only runs when a push changes `plugin.json`. If that version is already
+released, it does nothing. If a run fails after it pushed the tag, re-run it: it
+publishes the release from that tag. A manual run is a dry run unless you set
+`dry_run=false`. It prints the tag, the commit and the notes, and creates nothing:
+
+```bash
+gh workflow run release.yml --ref main -f dry_run=true
+```
+
+To add a "Known issues" section, edit the release on GitHub after the workflow has
+published it.
