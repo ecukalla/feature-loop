@@ -9,9 +9,10 @@
 set -eu
 
 NODE_VERSION="${NODE_VERSION:-22.20.0}"
-# Pinned agent-skills commit (override to move it). Installed from a local clone, so
-# `claude plugin install` never clones from github (slim images have no ssh client).
-AGENT_SKILLS_REF="${AGENT_SKILLS_REF:-7338cf0a5a9557275e3cd8dc520002e59215e0a7}"
+# Pinned agent-skills commit: the 0.6.19 release (override to move it). Pinned by commit,
+# not tag, so the code cannot change under the same name. Installed from a local clone,
+# so `claude plugin install` never clones from github (slim images have no ssh client).
+AGENT_SKILLS_REF="${AGENT_SKILLS_REF:-57d90c8b288b6d87787e6451f24af6e095ef4488}"
 export DEBIAN_FRONTEND=noninteractive
 
 if ! command -v apt-get > /dev/null 2>&1; then
@@ -40,12 +41,15 @@ if [ "$node_ok" -ne 1 ]; then
   rm -f /tmp/node.tar.xz
 fi
 
-# 3) Claude CLI (global). Pinned to 2.1.156 (override via CLAUDE_CODE_VERSION) because
-#    `latest` 2.1.154 — the Opus 4.8 launch — wedges headless `-p` runs with a 400
-#    "thinking blocks cannot be modified" (see #27, anthropics/claude-code#63247).
+# 3) Claude CLI (global), at the version feature-loop-docker passes as the
+#    CLAUDE_CODE_VERSION build arg: the pin in tools/package.json, unless overridden
+#    (#140). Never an unpinned `latest`: a fresh release once wedged headless `-p` runs
+#    (#27, anthropics/claude-code#63247).
 #    Presence-guarded (bring-your-own-base): a base that already ships claude keeps it.
-CLAUDE_CODE_VERSION="${CLAUDE_CODE_VERSION:-2.1.156}"
-command -v claude > /dev/null 2>&1 || npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+if ! command -v claude > /dev/null 2>&1; then
+  : "${CLAUDE_CODE_VERSION:?not set; feature-loop-docker passes it from tools/package.json}"
+  npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+fi
 
 # 4) non-root runtime user
 id -u fluser > /dev/null 2>&1 || useradd -m -s /bin/bash fluser

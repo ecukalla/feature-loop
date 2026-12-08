@@ -6,8 +6,9 @@ updates:
       interval: weekly
     commit-message:
       prefix: ci
-  # Tracks the Claude CLI pinned in tools/package.json (used by the
-  # validate-plugin CI job). Weekly bumps keep the security-relevant pin fresh.
+  # Tracks the Claude CLI pinned in tools/package.json, the one pin for the CLI that
+  # feature-loop-docker installs in the run container and the validate-plugin CI job
+  # uses. Weekly bumps keep the security-relevant pin fresh.
   - package-ecosystem: npm
     directory: /tools
     schedule:

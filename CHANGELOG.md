@@ -66,6 +66,19 @@ All notable changes to this project are documented here. The format follows
   the last known-good environment until the cause is fixed in #157. (#83)
 - `ROADMAP.md` is now a pointer to the GitHub issues that carry the planned work, instead
   of a checklist that had gone stale (it still listed publishing the repo as open). (#152)
+- **One pin for the Claude CLI.** The overlay hard-coded its own version (2.1.156) while
+  CI pinned another in `tools/package.json`, and the two had drifted. `feature-loop-docker`
+  now reads the exact version from `tools/package.json` and passes it to the overlay
+  build, so dependabot's bump moves both; a test fails if a second literal pin appears.
+  `CLAUDE_CODE_VERSION`, in the environment or `.featureloop`, overrides it for a run —
+  before, the host had no way to pass it to the overlay build. (#140, #90)
+- The Claude CLI pin moves to **2.1.332**, npm's `stable` release. The first
+  `feature-loop-docker` run after updating rebuilds the overlay. (#140)
+- agent-skills moves from an April 2026 commit to its **0.6.19** release (`57d90c8`). The
+  skills the default prompts use now find the repo's own test and build commands instead
+  of assuming `npm test`, and stop re-running a check on unchanged code. The plugin no
+  longer injects its meta-skill at session start and registers no hooks; the default
+  prompts already name each skill they use. (#140)
 
 ### Removed
 
