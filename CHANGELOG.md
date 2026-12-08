@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/release-notes.sh X.Y.Z` prints a version's release notes. It takes that
+  version's CHANGELOG section, joins the hard-wrapped lines and adds a link that
+  compares the version with the previous one. (#175)
+
 ### Fixed
 
 - Nothing checked that the three version strings agree, so a partial version bump
