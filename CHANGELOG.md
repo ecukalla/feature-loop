@@ -16,6 +16,11 @@ All notable changes to this project are documented here. The format follows
   inside the container and hands the feature branch back as a git bundle, which the
   runner fetches on the host. The `safe.directory "*"` wrapper is gone: git is told the
   mounted repo is safe for the engine's own fetches only. (#133, #74)
+- **`feature-loop-docker --auth oauth` on macOS deletes the OAuth token it copies out
+  of the Keychain.** Each run left a plaintext copy of the token in `$TMPDIR`. The
+  runner now deletes it when the run ends, whether the container finished or failed, the
+  run stopped early, or it was interrupted. A credentials file you point it at is never
+  touched. (#60)
 
 ### Added
 

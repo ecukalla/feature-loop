@@ -480,6 +480,131 @@ EOF
   [ "$canary_intact" -eq 1 ]
 }
 
+# --- --auth oauth on macOS deletes the token it copied out of the Keychain (#60) -----
+
+# A Mac with no credentials file, in $d: `uname` says Darwin and `security` prints a
+# token, so the runner copies it into a mktemp file under $d/tmp. The fakes log what they
+# saw to $d/fl.log: how many token files existed when `security` and the overlay build
+# ran, and the mounted file's path and contents at `docker run`. FAKE_SECURITY_RC,
+# FAKE_BUILD_RC, FAKE_BUILD_SIGNAL (sent to the runner) and FAKE_RUN_RC steer them.
+_fake_mac_keychain() {
+  d="$(mktemp -d)"
+  mkdir "$d/tmp" "$d/stub" "$d/work"
+  cat > "$d/stub/uname" << 'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  -s | "") echo Darwin ;;
+  *) /usr/bin/uname "$@" ;;
+esac
+EOF
+  cat > "$d/stub/security" << EOF
+#!/usr/bin/env bash
+echo "security: token files=\$(find "\$TMPDIR" -name 'fl-claude-creds.*' | wc -l | tr -d ' ')" >> "$d/fl.log"
+[ "\${FAKE_SECURITY_RC:-0}" -eq 0 ] || exit "\$FAKE_SECURITY_RC"
+echo '{"fake":"oauth-token"}'
+EOF
+  cat > "$d/stub/docker" << EOF
+#!/usr/bin/env bash
+case "\$1" in
+  build)
+    echo "build: token files=\$(find "\$TMPDIR" -name 'fl-claude-creds.*' | wc -l | tr -d ' ')" >> "$d/fl.log"
+    [ -z "\${FAKE_BUILD_SIGNAL:-}" ] || kill -"\$FAKE_BUILD_SIGNAL" "\$PPID"
+    exit "\${FAKE_BUILD_RC:-0}"
+    ;;
+  run)
+    for a in "\$@"; do
+      case "\$a" in
+        *:/home/fluser/.claude/.credentials.json:rw)
+          echo "run: mounted \${a%%:*} = \$(cat "\${a%%:*}")" >> "$d/fl.log"
+          ;;
+      esac
+    done
+    exit "\${FAKE_RUN_RC:-0}"
+    ;;
+esac
+EOF
+  chmod +x "$d/stub/uname" "$d/stub/security" "$d/stub/docker"
+  (cd "$d/work" && git init -q && _with_origin_main && echo 'FL_GATES=true' > .featureloop)
+}
+
+# Run the runner on the fake Mac: env assignments may precede it (FAKE_*).
+_run_oauth_on_fake_mac() {
+  cd "$d/work" || return 1
+  : > "$d/fl.log"
+  TMPDIR="$d/tmp" PATH="$d/stub:$PATH" FL_OAUTH_CREDS=/nonexistent \
+    FL_ARCHIVE_DIR="$d/arc" run "$FLD" --auth oauth TKT slug
+  cd "$REPO_ROOT" || return 1
+}
+
+_token_files_left() { find "$d/tmp" -name 'fl-claude-creds.*' | wc -l | tr -d ' '; }
+
+@test "feature-loop-docker --auth oauth on macOS deletes the Keychain token after the container exits" {
+  _fake_mac_keychain
+
+  _run_oauth_on_fake_mac
+  ok_status="$status"
+  ok_left="$(_token_files_left)"
+  # Positive control: the container got a mktemp file under TMPDIR holding the token,
+  # so "nothing left" below means it was deleted, not that it never existed.
+  ok_mounted="$(sed -n 's/^run: mounted \(.*\) = .*/\1/p' "$d/fl.log")"
+  ok_contents="$(sed -n 's/^run: mounted .* = //p' "$d/fl.log")"
+
+  # A failing container: its exit code still comes through, and the token still goes.
+  FAKE_RUN_RC=3 _run_oauth_on_fake_mac
+  fail_status="$status"
+  fail_left="$(_token_files_left)"
+  fail_mounted="$(sed -n 's/^run: mounted \(.*\) = .*/\1/p' "$d/fl.log")"
+
+  tmp="$d/tmp"
+  rm -rf "$d"
+  [ "$ok_status" -eq 0 ]
+  [ -n "$ok_mounted" ]
+  # the mounted file is $tmp/fl-claude-creds.* (stripping that prefix changes the path)
+  [ "${ok_mounted#"$tmp/fl-claude-creds."}" != "$ok_mounted" ]
+  [ "$ok_contents" = '{"fake":"oauth-token"}' ]
+  [ "$ok_left" -eq 0 ]
+  [ "$fail_status" -eq 3 ]
+  [ -n "$fail_mounted" ]
+  [ "$fail_left" -eq 0 ]
+}
+
+@test "feature-loop-docker --auth oauth on macOS deletes the Keychain token when it stops before the container" {
+  _fake_mac_keychain
+
+  # `security` fails after mktemp made the (still empty) token file.
+  FAKE_SECURITY_RC=44 _run_oauth_on_fake_mac
+  sec_status="$status"
+  sec_seen="$(sed -n 's/^security: token files=//p' "$d/fl.log")"
+  sec_left="$(_token_files_left)"
+
+  # The overlay build fails.
+  FAKE_BUILD_RC=1 _run_oauth_on_fake_mac
+  build_status="$status"
+  build_seen="$(sed -n 's/^build: token files=//p' "$d/fl.log")"
+  build_left="$(_token_files_left)"
+
+  # The runner is told to stop (TERM) during the overlay build. It must stop, not go on
+  # to start the container, and delete the token on the way out.
+  FAKE_BUILD_SIGNAL=TERM _run_oauth_on_fake_mac
+  term_status="$status"
+  term_seen="$(sed -n 's/^build: token files=//p' "$d/fl.log")"
+  term_ran=0
+  grep -q '^run:' "$d/fl.log" && term_ran=1
+  term_left="$(_token_files_left)"
+
+  rm -rf "$d"
+  [ "$sec_status" -eq 2 ]
+  [ "$sec_seen" -eq 1 ]
+  [ "$sec_left" -eq 0 ]
+  [ "$build_status" -ne 0 ]
+  [ "$build_seen" -eq 1 ]
+  [ "$build_left" -eq 0 ]
+  [ "$term_status" -eq 143 ]
+  [ "$term_seen" -eq 1 ]
+  [ "$term_ran" -eq 0 ]
+  [ "$term_left" -eq 0 ]
+}
+
 # --- --auth oauth no longer prints a billing notice ----------------------------------
 
 @test "feature-loop-docker --auth oauth prints no billing notice; FL_NO_BILLING_NOTICE is ignored" {
