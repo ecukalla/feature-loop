@@ -1664,3 +1664,107 @@ EOF
   [ "$rc" -eq 0 ]           # reached green
   [ "$retro_called" -eq 1 ] # the retrospective ran on a normal finish
 }
+
+# --- one pin for the Claude CLI: tools/package.json (#140) ----------------------------
+#
+# The overlay hard-coded its own CLI version while CI pinned another in
+# tools/package.json, and the two drifted (2.1.156 in the overlay, 2.1.163 in CI). Now the
+# runner reads tools/package.json and hands the version to the overlay build as the
+# CLAUDE_CODE_VERSION build arg; CLAUDE_CODE_VERSION in the environment overrides it.
+
+_cli_pin() {
+  sed -n 's/^[[:space:]]*"@anthropic-ai\/claude-code":[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$REPO_ROOT/tools/package.json"
+}
+
+# Stub `docker` in PATH dir $1: log its args (one per line) to $1/docker.log and keep a
+# copy of the build context's Dockerfile as $1/Dockerfile. Without FL_DOCKERFILE the
+# overlay is the only image the runner builds.
+_stub_docker_keeping_dockerfile() {
+  cat > "$1/docker" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "$1/docker.log"
+if [ "\${1:-}" = build ]; then
+  for ctx in "\$@"; do :; done
+  cp "\$ctx/Dockerfile" "$1/Dockerfile"
+fi
+exit 0
+EOF
+  chmod +x "$1/docker"
+}
+
+# Run feature-loop-docker on a throwaway repo against the stub above, with no
+# CLAUDE_CODE_VERSION from the caller's environment; extra VAR=value args are added to the
+# runner's environment. Sets $tmp, $stub and $rc.
+_run_runner_keeping_dockerfile() {
+  tmp="$(mktemp -d)"
+  stub="$(mktemp -d)"
+  _stub_docker_keeping_dockerfile "$stub"
+  rc=0
+  (
+    cd "$tmp" || exit 1
+    git init -q
+    _with_origin_main
+    echo 'FL_GATES=true' > .featureloop
+    env -u CLAUDE_CODE_VERSION PATH="$stub:$PATH" ANTHROPIC_API_KEY=sk-test "$@" \
+      "$FLD" TKT slug
+  ) > "$stub/out.log" 2>&1 || rc=$?
+}
+
+# The value passed with `--build-arg`, read from the stub's argument log; empty if none.
+_build_arg() {
+  grep -A1 -x -- '--build-arg' "$stub/docker.log" 2> /dev/null | grep "^$1=" || true
+}
+
+@test "feature-loop-docker builds the overlay with the Claude CLI pinned in tools/package.json (#140)" {
+  pin="$(_cli_pin)"
+  _run_runner_keeping_dockerfile
+
+  arg="$(_build_arg CLAUDE_CODE_VERSION)"
+  # The overlay's Dockerfile must declare the arg before the RUN that installs the CLI,
+  # or Docker drops the value (and a changed pin would not rebuild the cached layer).
+  declared=0
+  awk '/^ARG CLAUDE_CODE_VERSION$/ { a = NR } /^RUN / && !r { r = NR }
+       END { exit !(a && r && a < r) }' "$stub/Dockerfile" 2> /dev/null && declared=1
+  exact=0
+  grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' <<< "$pin" && exact=1
+
+  rm -rf "$tmp" "$stub"
+  [ "$exact" -eq 1 ] # an exact version: a range would resolve differently in CI and the overlay
+  [ "$arg" = "CLAUDE_CODE_VERSION=$pin" ]
+  [ "$declared" -eq 1 ]
+}
+
+@test "CLAUDE_CODE_VERSION overrides the pinned Claude CLI version (#140)" {
+  _run_runner_keeping_dockerfile CLAUDE_CODE_VERSION=next
+  arg="$(_build_arg CLAUDE_CODE_VERSION)"
+  rm -rf "$tmp" "$stub"
+  [ "$arg" = "CLAUDE_CODE_VERSION=next" ]
+}
+
+@test "feature-loop-docker rejects an invalid CLAUDE_CODE_VERSION before building (#140)" {
+  _run_runner_keeping_dockerfile 'CLAUDE_CODE_VERSION=1.0 $(touch pwned)'
+  built=0
+  grep -qx build "$stub/docker.log" 2> /dev/null && built=1
+  out="$(cat "$stub/out.log")"
+  rm -rf "$tmp" "$stub"
+  [ "$rc" -eq 2 ]
+  [ "$built" -eq 0 ]
+  [[ "$out" == *"invalid CLAUDE_CODE_VERSION"* ]]
+}
+
+@test "the Claude CLI is pinned in one place, tools/package.json (#140)" {
+  # Any other literal version is a second pin, and second pins drift. CHANGELOG.md is
+  # history, tools/package-lock.json is generated from tools/package.json, and tests/
+  # holds fixtures.
+  pin="$(_cli_pin)"
+  [ -n "$pin" ]
+  run git -C "$REPO_ROOT" grep -nE -e 'claude-code@[0-9]' -e 'CLAUDE_CODE_VERSION:?[-=][0-9]' \
+    -- . ':(exclude)tools/package.json' ':(exclude)tools/package-lock.json' \
+    ':(exclude)CHANGELOG.md' ':(exclude)tests'
+  [ "$status" -eq 1 ] # git grep: 1 = no match
+  run git -C "$REPO_ROOT" grep -nF -e "$pin" \
+    -- . ':(exclude)tools/package.json' ':(exclude)tools/package-lock.json' \
+    ':(exclude)CHANGELOG.md' ':(exclude)tests'
+  [ "$status" -eq 1 ]
+}

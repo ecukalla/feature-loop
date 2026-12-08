@@ -152,3 +152,14 @@ _guarded() {
   [ "$rc" -eq 143 ]
   [ "$(cat "$SRC/.worktrees/FLE2E/built-2.txt")" = "built 2" ]
 }
+
+@test "e2e: the overlay runs the Claude CLI version pinned in tools/package.json (#140)" {
+  # The runner passes the pin as a build arg, so moving it must also rebuild the cached
+  # overlay layer: the bootstrap script itself no longer changes when the pin does.
+  pin="$(sed -n 's/^[[:space:]]*"@anthropic-ai\/claude-code":[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$BATS_TEST_DIRNAME/../tools/package.json")"
+  [ -n "$pin" ]
+  run docker run --rm "$IMAGE" claude --version
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"$pin"* ]]
+}

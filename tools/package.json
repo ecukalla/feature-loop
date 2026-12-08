@@ -2,7 +2,7 @@
   "name": "feature-loop-tools",
   "version": "0.0.0",
   "private": true,
-  "description": "Version-pinning tracking file for CI tooling. Not used at runtime; lets dependabot bump the Claude CLI used by the validate-plugin CI job.",
+  "description": "The one pin for the Claude CLI: feature-loop-docker installs this version in the run container, and the validate-plugin CI job installs it from the lockfile. Dependabot bumps it.",
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.270"
   }
