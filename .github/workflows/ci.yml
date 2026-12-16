@@ -21,7 +21,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.0
+      - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v6.3.0
         with:
           python-version: "3.14"
@@ -43,7 +43,7 @@ jobs:
     # so the test environment only changes by an edit to this file. See #157.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.0
+      - uses: actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
       # Record the exact version in the log so drift is visible.
       - run: bats --version
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y bats=1.10.0-1
       - run: docker version
       - run: bats --print-output-on-failure tests/e2e-docker.bats
@@ -68,7 +68,7 @@ jobs:
   validate-plugin:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.0
+      - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.0.0
         with:
           node-version: "22"
